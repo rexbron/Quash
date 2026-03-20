@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		DF7D08DA2F6DAA48005B21E4 /* Quash.icon in Resources */ = {isa = PBXBuildFile; fileRef = DF7D08D92F6DAA48005B21E4 /* Quash.icon */; };
 		DFB964AF2F6C5B87005D0A6A /* QuashAction.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = DFB964A12F6C5B87005D0A6A /* QuashAction.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
@@ -52,6 +53,7 @@
 		DF0849F62F6B282800D4789A /* Quash.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Quash.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		DF084A062F6B282900D4789A /* QuashTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = QuashTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		DF084A102F6B282900D4789A /* QuashUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = QuashUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		DF7D08D92F6DAA48005B21E4 /* Quash.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = Quash.icon; sourceTree = "<group>"; };
 		DFB964A12F6C5B87005D0A6A /* QuashAction.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = QuashAction.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -126,6 +128,7 @@
 		DF0849ED2F6B282800D4789A = {
 			isa = PBXGroup;
 			children = (
+				DF7D08D92F6DAA48005B21E4 /* Quash.icon */,
 				DF0849F82F6B282800D4789A /* Quash */,
 				DF084A092F6B282900D4789A /* QuashTests */,
 				DF084A132F6B282900D4789A /* QuashUITests */,
@@ -293,6 +296,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				DF7D08DA2F6DAA48005B21E4 /* Quash.icon in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -490,8 +494,9 @@
 		DF084A1B2F6B282900D4789A /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_APPICON_NAME = Quash;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
@@ -533,8 +538,9 @@
 		DF084A1C2F6B282900D4789A /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_APPICON_NAME = Quash;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "-";
 				CODE_SIGN_STYLE = Automatic;

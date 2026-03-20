@@ -1,6 +1,8 @@
 import SwiftUI
+import Combine
 import AVFoundation
 import UniformTypeIdentifiers
+import os.log
 
 // MARK: - Content View
 
@@ -18,6 +20,7 @@ struct ContentView: View {
     @State private var showFilePicker:      Bool = false
     @State private var allowResolutionReduce: Bool = true
     @State private var probeTask:           Task<Void, Never>? = nil
+    @State private var probeError:          String? = nil
 
     struct AssetInfo {
         var duration:             Double
@@ -36,7 +39,7 @@ struct ContentView: View {
                 ScrollView {
                     VStack(spacing: 24) {
                         dropZone
-                        if assetInfo != nil || isProbing { assetInfoCard }
+                        if assetInfo != nil || isProbing || probeError != nil { assetInfoCard }
                         if assetInfo != nil {
                             settingsCard
                             encodeButton
@@ -204,6 +207,21 @@ struct ContentView: View {
                 .padding(16)
                 .background(Color.white.opacity(0.04))
                 .clipShape(RoundedRectangle(cornerRadius: 12))
+            } else if let msg = probeError {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.orange.opacity(0.8))
+                        .font(.system(size: 14))
+                    Text(msg)
+                        .font(.system(size: 12))
+                        .foregroundColor(.white.opacity(0.6))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(16)
+                .background(Color.orange.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.orange.opacity(0.25), lineWidth: 1))
             }
         }
     }
@@ -283,7 +301,7 @@ struct ContentView: View {
                     Text("Reduce Resolution if Needed")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(.white.opacity(0.85))
-                    Text("Reduce output resolution to improve compression quality")
+                    Text("If the target is very tight, pass 2 will halve the output dimensions.")
                         .font(.system(size: 11))
                         .foregroundColor(.white.opacity(0.4))
                         .fixedSize(horizontal: false, vertical: true)
@@ -489,9 +507,10 @@ struct ContentView: View {
 
     func handleDroppedURL(_ url: URL) {
         let accessing = url.startAccessingSecurityScopedResource()
-        inputURL  = url
-        assetInfo = nil
-        isProbing = true
+        inputURL   = url
+        assetInfo  = nil
+        probeError = nil
+        isProbing  = true
         probeTask?.cancel()
         probeTask = Task { @MainActor in
             defer { if accessing { url.stopAccessingSecurityScopedResource() } }
@@ -504,7 +523,12 @@ struct ContentView: View {
                     filename:             url.lastPathComponent
                 )
             } catch {
-                assetInfo = nil
+                assetInfo  = nil
+                let ext    = url.pathExtension.uppercased()
+                probeError = ext.isEmpty
+                    ? "This file couldn't be read. Make sure it contains a video track."
+                    : "\(ext) files may not be supported. Try converting to MOV or MP4 first."
+                EncoderSupport.log.error("Probe failed for \(url.lastPathComponent): \(error.localizedDescription)")
             }
             isProbing = false
         }
@@ -522,16 +546,32 @@ struct ContentView: View {
         guard panel.runModal() == .OK, let out = panel.url else { return }
         outputURL = out
 
-        let accessing = inURL.startAccessingSecurityScopedResource()
+        // Start security-scoped access for both URLs and hold it for the
+        // entire encode — encode() is now synchronous (fires Task.detached
+        // internally) so we must not stop access until encoding is done.
+        // We observe encoder.state and stop access when it reaches .done.
+        let inAccessing  = inURL.startAccessingSecurityScopedResource()
+        let outAccessing = out.startAccessingSecurityScopedResource()
+
         let config = EncodingConfig(
             targetFileSizeMB:      targetSizeMB,
             inputURL:              inURL,
             outputURL:             out,
             allowResolutionReduce: allowResolutionReduce
         )
-        Task {
-            defer { if accessing { inURL.stopAccessingSecurityScopedResource() } }
-            await encoder.encode(config: config)
+        encoder.encode(config: config)
+
+        // Watch for encode completion then release scopes
+        let capturedIn  = inURL
+        let capturedOut = out
+        Task { @MainActor in
+            for await state in encoder.$state.values {
+                if case .done = state {
+                    if inAccessing  { capturedIn.stopAccessingSecurityScopedResource() }
+                    if outAccessing { capturedOut.stopAccessingSecurityScopedResource() }
+                    break
+                }
+            }
         }
     }
 
@@ -539,10 +579,11 @@ struct ContentView: View {
         encoder.state         = .idle
         inputURL              = nil
         assetInfo             = nil
+        probeError            = nil
         outputURL             = nil
         targetSizeMB          = 100
         targetSizeText        = "100"
-        allowResolutionReduce = false
+        allowResolutionReduce = true
     }
 
     // MARK: Helpers

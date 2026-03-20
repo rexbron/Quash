@@ -35,7 +35,7 @@ struct QuashApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Temp file written during encode for oscillation recovery.
-    static let tmpBestURL = FileManager.default.temporaryDirectory
+    nonisolated static let tmpBestURL = FileManager.default.temporaryDirectory
         .appendingPathComponent("quash_tmp_best.mp4")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
