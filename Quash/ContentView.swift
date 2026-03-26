@@ -357,9 +357,9 @@ struct ContentView: View {
     var progressCard: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                let passLabel = encoder.progress.totalPasses > 1
-                    ? "PASS \(encoder.progress.passNumber) OF \(encoder.progress.totalPasses)"
-                    : "ENCODING"
+                let passLabel = encoder.progress.isCopying
+                    ? "COPYING"
+                    : "PASS \(encoder.progress.passNumber)"
                 Text(passLabel)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(.white.opacity(0.3)).tracking(2)
@@ -375,54 +375,96 @@ struct ContentView: View {
                 }
             }
 
+            // Progress bar — blue/purple for encode, green/cyan for copy
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.08)).frame(height: 6)
                     RoundedRectangle(cornerRadius: 4)
-                        .fill(LinearGradient(colors: [.blue, .purple], startPoint: .leading, endPoint: .trailing))
-                        .frame(width: geo.size.width * encoder.progress.percentComplete, height: 6)
-                        .animation(.easeInOut(duration: 0.4), value: encoder.progress.percentComplete)
+                        .fill(encoder.progress.isCopying
+                              ? LinearGradient(colors: [.green, .cyan], startPoint: .leading, endPoint: .trailing)
+                              : LinearGradient(colors: [.blue, .purple], startPoint: .leading, endPoint: .trailing))
+                        .frame(width: geo.size.width * (encoder.progress.isCopying
+                                                         ? encoder.progress.copyProgress
+                                                         : encoder.progress.percentComplete), height: 6)
+                        .animation(.easeInOut(duration: 0.3), value: encoder.progress.isCopying
+                                                                       ? encoder.progress.copyProgress
+                                                                       : encoder.progress.percentComplete)
                 }
             }
             .frame(height: 6)
 
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(String(format: "%.1f%%", encoder.progress.percentComplete * 100))
-                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                        .foregroundColor(.white)
-                    if encoder.progress.currentFPS > 0 {
-                        HStack(spacing: 4) {
-                            Image(systemName: "film").font(.system(size: 9))
-                            Text(String(format: "%.1f fps", encoder.progress.currentFPS))
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+            if encoder.progress.isCopying {
+                // Copy phase: show simple status text
+                Text("Saving to destination…")
+                    .font(.system(size: 11))
+                    .foregroundColor(.white.opacity(0.4))
+            } else {
+                // Encode phase: encoding params + timing stats
+                if encoder.progress.encodeWidth > 0 {
+                    HStack(spacing: 20) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("QUALITY").font(.system(size: 9, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.3)).tracking(1)
+                            Text(String(format: "%.3f", encoder.progress.currentQ))
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.7))
                         }
-                        .foregroundColor(.blue.opacity(0.8))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("RESOLUTION").font(.system(size: 9, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.3)).tracking(1)
+                            Text("\(encoder.progress.encodeWidth)×\(encoder.progress.encodeHeight)")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.7))
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("AUDIO").font(.system(size: 9, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.3)).tracking(1)
+                            Text("\(encoder.progress.audioBitrate) kbps")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.7))
+                        }
+                        Spacer()
                     }
                 }
-                Spacer()
-                VStack(alignment: .trailing, spacing: 2) {
-                    HStack(spacing: 0) {
-                        Text("Elapsed: ")
-                            .font(.system(size: 11)).foregroundColor(.white.opacity(0.4))
-                        Text(encoder.progress.formattedElapsed)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.4))
-                            .frame(minWidth: 44, alignment: .trailing)
-                    }
-                    HStack(spacing: 0) {
-                        Text("Remaining: ")
-                            .font(.system(size: 11)).foregroundColor(.white.opacity(0.4))
-                        Text(encoder.progress.estimatedSecondsRemaining != nil
-                             ? encoder.progress.formattedRemaining : "—")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.4))
-                            .frame(minWidth: 44, alignment: .trailing)
-                    }
-                }
-            }
 
-            Button("Cancel") { encoder.cancel() }.buttonStyle(GhostButtonStyle(destructive: true))
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(String(format: "%.1f%%", encoder.progress.percentComplete * 100))
+                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.white)
+                        if encoder.progress.currentFPS > 0 {
+                            HStack(spacing: 4) {
+                                Image(systemName: "film").font(.system(size: 9))
+                                Text(String(format: "%.1f fps", encoder.progress.currentFPS))
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            }
+                            .foregroundColor(.blue.opacity(0.8))
+                        }
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 2) {
+                        HStack(spacing: 0) {
+                            Text("Elapsed: ")
+                                .font(.system(size: 11)).foregroundColor(.white.opacity(0.4))
+                            Text(encoder.progress.formattedElapsed)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.4))
+                                .frame(minWidth: 44, alignment: .trailing)
+                        }
+                        HStack(spacing: 0) {
+                            Text("Remaining: ")
+                                .font(.system(size: 11)).foregroundColor(.white.opacity(0.4))
+                            Text(encoder.progress.estimatedSecondsRemaining != nil
+                                 ? encoder.progress.formattedRemaining : "—")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.4))
+                                .frame(minWidth: 44, alignment: .trailing)
+                        }
+                    }
+                }
+
+                Button("Cancel") { encoder.cancel() }.buttonStyle(GhostButtonStyle(destructive: true))
+            }
         }
         .padding(20)
         .background(Color.white.opacity(0.04))
@@ -500,6 +542,29 @@ struct ContentView: View {
             .padding(16)
             .background(Color.white.opacity(0.04))
             .clipShape(RoundedRectangle(cornerRadius: 12))
+
+        case .cancelledWithResult(let url, let sizeMB):
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle").font(.system(size: 20)).foregroundColor(.orange)
+                    Text("Cancelled — Best Result Saved")
+                        .font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
+                    Spacer()
+                }
+                Text(String(format: "Encode was cancelled. Best undershoot (%.1f MB) was saved to the destination.", sizeMB))
+                    .font(.system(size: 12)).foregroundColor(.white.opacity(0.5))
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    Button("Reveal in Finder") {
+                        NSWorkspace.shared.selectFile(url.path, inFileViewerRootedAtPath: "")
+                    }.buttonStyle(GhostButtonStyle())
+                    Button("Start Over") { resetState() }.buttonStyle(GhostButtonStyle())
+                }
+            }
+            .padding(20)
+            .background(Color.orange.opacity(0.06))
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Color.orange.opacity(0.2), lineWidth: 1))
         }
     }
 

@@ -13,6 +13,7 @@ struct QuashApp: App {
 
     @StateObject private var appState = AppState()
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
         WindowGroup {
@@ -26,7 +27,16 @@ struct QuashApp: App {
         .windowResizability(.contentSize)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(after: .windowArrangement) {
+                Button("Show Log") { openWindow(id: "log") }
+                    .keyboardShortcut("l", modifiers: [.command, .shift])
+            }
         }
+
+        Window("Log", id: "log") {
+            LogView()
+        }
+        .windowResizability(.contentMinSize)
     }
 }
 
@@ -76,6 +86,7 @@ final class AppState: ObservableObject {
         let urls: [URL] = components?.queryItems?
             .filter   { $0.name == "url" }
             .compactMap { $0.value.flatMap { URL(string: $0) } }
+            .filter   { $0.isFileURL }   // reject non-file:// URLs (http, ftp, etc.)
             ?? []
         guard !urls.isEmpty else { return }
         pendingURLs = urls
