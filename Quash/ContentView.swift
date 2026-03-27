@@ -53,6 +53,11 @@ struct ContentView: View {
             }
         }
         .frame(width: 640)
+        .onReceive(encoder.$progress) { p in
+            if case .encoding = encoder.state {
+                DockProgress.show(percent: p.percentComplete)
+            }
+        }
         .onReceive(appState.$pendingURLs) { urls in
             // Called when Quash is opened via the Finder Quick Action.
             // Load the first file automatically; ignore if already encoding.
@@ -626,14 +631,26 @@ struct ContentView: View {
         )
         encoder.encode(config: config)
 
-        // Watch for encode completion then release scopes
+        // Watch for encode completion: release scopes, clear dock, post notification
         let capturedIn  = inURL
         let capturedOut = out
+        let filename    = inURL.lastPathComponent
         Task { @MainActor in
             for await state in encoder.$state.values {
-                if case .done = state {
+                if case .done(let result) = state {
                     if inAccessing  { capturedIn.stopAccessingSecurityScopedResource() }
                     if outAccessing { capturedOut.stopAccessingSecurityScopedResource() }
+                    DockProgress.clear()
+                    switch result {
+                    case .success(_, let sizeMB, let duration, _):
+                        EncodeNotifications.postComplete(sizeMB: sizeMB, duration: duration, filename: filename)
+                    case .failure(let message):
+                        EncodeNotifications.postFailed(filename: filename, message: message)
+                    case .cancelledWithResult(_, let sizeMB):
+                        EncodeNotifications.postCancelledWithResult(sizeMB: sizeMB, filename: filename)
+                    case .cancelled:
+                        break
+                    }
                     break
                 }
             }
