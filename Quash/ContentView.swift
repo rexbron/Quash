@@ -2,32 +2,18 @@ import SwiftUI
 import Combine
 import AVFoundation
 import UniformTypeIdentifiers
-import os.log
 
 // MARK: - Content View
 
 struct ContentView: View {
-    @StateObject private var encoder = VideoEncoder()
+    @StateObject private var queue = BatchQueue()
     @EnvironmentObject private var appState: AppState
 
-    @State private var inputURL:            URL? = nil
     @State private var targetSizeMB:        Double = 100
     @State private var targetSizeText:      String = "100"
-    @State private var isDraggingOver:      Bool = false
-    @State private var assetInfo:           AssetInfo? = nil
-    @State private var isProbing:           Bool = false
-    @State private var outputURL:           URL? = nil
-    @State private var showFilePicker:      Bool = false
+    @State private var isDraggingOver:      Bool   = false
+    @State private var showFilePicker:      Bool   = false
     @State private var allowResolutionReduce: Bool = true
-    @State private var probeTask:           Task<Void, Never>? = nil
-    @State private var probeError:          String? = nil
-
-    struct AssetInfo {
-        var duration:             Double
-        var naturalSize:          CGSize
-        var estimatedBitrateMbps: Double
-        var filename:             String
-    }
 
     // MARK: Body
 
@@ -37,15 +23,12 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 titleBar.padding(.top, 28)
                 ScrollView {
-                    VStack(spacing: 24) {
+                    VStack(spacing: 20) {
                         dropZone
-                        if assetInfo != nil || isProbing || probeError != nil { assetInfoCard }
-                        if assetInfo != nil {
-                            settingsCard
-                            encodeButton
+                        settingsCard
+                        if !queue.items.isEmpty {
+                            queueCard
                         }
-                        if case .encoding = encoder.state { progressCard }
-                        if case .done(let result) = encoder.state { resultCard(result: result) }
                     }
                     .padding(.horizontal, 32)
                     .padding(.bottom, 32)
@@ -53,27 +36,41 @@ struct ContentView: View {
             }
         }
         .frame(width: 640)
-        .onReceive(encoder.$progress) { p in
-            if case .encoding = encoder.state {
-                DockProgress.show(percent: p.percentComplete)
+        .onReceive(queue.$items) { _ in
+            let pct = queue.overallProgress
+            if queue.isProcessing {
+                DockProgress.show(percent: pct)
+            } else {
+                DockProgress.clear()
+            }
+        }
+        .onReceive(queue.$isProcessing) { processing in
+            if !processing { DockProgress.clear() }
+        }
+        .onChange(of: queue.completedCount) { old, new in
+            // Post summary notification when queue finishes
+            guard !queue.isProcessing,
+                  new > old,
+                  new == queue.items.count else { return }
+            let total   = queue.items.count
+            let success = queue.successCount
+            if success == total {
+                EncodeNotifications.postQueueComplete(count: total)
+            } else {
+                EncodeNotifications.postQueueCompleteWithFailures(success: success, total: total)
             }
         }
         .onReceive(appState.$pendingURLs) { urls in
-            // Called when Quash is opened via the Finder Quick Action.
-            // Load the first file automatically; ignore if already encoding.
-            guard let url = urls.first,
-                  case .idle = encoder.state else { return }
-            handleDroppedURL(url)
+            guard !urls.isEmpty else { return }
+            addURLs(urls)
             appState.pendingURLs = []
         }
         .fileImporter(
             isPresented: $showFilePicker,
             allowedContentTypes: videoContentTypes,
-            allowsMultipleSelection: false
+            allowsMultipleSelection: true
         ) { result in
-            if case .success(let urls) = result, let url = urls.first {
-                handleDroppedURL(url)
-            }
+            if case .success(let urls) = result { addURLs(urls) }
         }
     }
 
@@ -123,10 +120,12 @@ struct ContentView: View {
             }
             HStack(spacing: 6) {
                 Circle()
-                    .fill(encoder.hardwareAvailable ? Color.green : Color.orange)
+                    .fill(queue.hardwareAvailable ? Color.green : Color.orange)
                     .frame(width: 6, height: 6)
-                    .shadow(color: encoder.hardwareAvailable ? .green : .orange, radius: 3)
-                Text(encoder.hardwareAvailable ? "Hardware Acceleration Active" : "Software Encoding Mode")
+                    .shadow(color: queue.hardwareAvailable ? .green : .orange, radius: 3)
+                Text(queue.hardwareAvailable
+                     ? "Hardware Acceleration · \(queue.hwSlots) parallel passes"
+                     : "Software Encoding Mode")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.white.opacity(0.5))
             }
@@ -151,84 +150,39 @@ struct ContentView: View {
             VStack(spacing: 14) {
                 ZStack {
                     Circle().fill(Color.blue.opacity(0.12)).frame(width: 60, height: 60)
-                    Image(systemName: inputURL == nil ? "arrow.down.doc" : "checkmark.circle.fill")
+                    Image(systemName: "arrow.down.doc")
                         .font(.system(size: 26, weight: .light))
-                        .foregroundStyle(
-                            inputURL == nil
-                                ? AnyShapeStyle(Color.white.opacity(0.4))
-                                : AnyShapeStyle(LinearGradient(colors: [.blue, .cyan],
-                                                               startPoint: .top, endPoint: .bottom))
-                        )
+                        .foregroundStyle(Color.white.opacity(0.4))
                 }
                 .scaleEffect(isDraggingOver ? 1.1 : 1.0)
                 .animation(.spring(response: 0.3), value: isDraggingOver)
 
-                if let info = assetInfo {
-                    VStack(spacing: 4) {
-                        Text(info.filename)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.9))
-                            .lineLimit(1).truncationMode(.middle)
-                        Text("\(formatDuration(info.duration))  ·  \(Int(info.naturalSize.width))×\(Int(info.naturalSize.height))  ·  \(String(format: "%.1f", info.estimatedBitrateMbps)) Mbps")
-                            .font(.system(size: 11))
-                            .foregroundColor(.white.opacity(0.45))
-                    }
-                } else if isProbing {
-                    Text("Analysing video…").font(.system(size: 13)).foregroundColor(.white.opacity(0.5))
-                } else {
-                    VStack(spacing: 4) {
-                        Text("Drop a video file here")
-                            .font(.system(size: 14, weight: .medium)).foregroundColor(.white.opacity(0.7))
-                        Text("or click to browse")
-                            .font(.system(size: 12)).foregroundColor(.white.opacity(0.35))
-                    }
+                VStack(spacing: 4) {
+                    Text("Drop video files here")
+                        .font(.system(size: 14, weight: .medium)).foregroundColor(.white.opacity(0.7))
+                    Text("Multiple files supported · or click to browse")
+                        .font(.system(size: 12)).foregroundColor(.white.opacity(0.35))
                 }
 
-                Button(inputURL == nil ? "Browse Files" : "Change File") { showFilePicker = true }
+                Button("Browse Files") { showFilePicker = true }
                     .buttonStyle(GhostButtonStyle())
             }
-            .padding(.vertical, 36).padding(.horizontal, 24)
+            .padding(.vertical, 32).padding(.horizontal, 24)
         }
         .onDrop(of: [.fileURL], isTargeted: $isDraggingOver) { providers in
-            guard let provider = providers.first else { return false }
-            _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                if let url { DispatchQueue.main.async { handleDroppedURL(url) } }
+            var urls: [URL] = []
+            let group = DispatchGroup()
+            for provider in providers {
+                group.enter()
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                    if let url { urls.append(url) }
+                    group.leave()
+                }
             }
-            return true
+            group.notify(queue: .main) { if !urls.isEmpty { addURLs(urls) } }
+            return !providers.isEmpty
         }
         .animation(.easeInOut(duration: 0.2), value: isDraggingOver)
-    }
-
-    // MARK: Asset info card
-
-    var assetInfoCard: some View {
-        Group {
-            if isProbing {
-                HStack(spacing: 12) {
-                    ProgressView().scaleEffect(0.7).tint(.white.opacity(0.5))
-                    Text("Reading file metadata…").font(.system(size: 12)).foregroundColor(.white.opacity(0.4))
-                    Spacer()
-                }
-                .padding(16)
-                .background(Color.white.opacity(0.04))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-            } else if let msg = probeError {
-                HStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundColor(.orange.opacity(0.8))
-                        .font(.system(size: 14))
-                    Text(msg)
-                        .font(.system(size: 12))
-                        .foregroundColor(.white.opacity(0.6))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                }
-                .padding(16)
-                .background(Color.orange.opacity(0.08))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.orange.opacity(0.25), lineWidth: 1))
-            }
-        }
     }
 
     // MARK: Settings card
@@ -240,7 +194,6 @@ struct ContentView: View {
                 .foregroundColor(.white.opacity(0.3))
                 .tracking(2)
 
-            // Target size
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("Target File Size")
@@ -280,42 +233,22 @@ struct ContentView: View {
                     }
                     Spacer()
                 }
-
-                // Live bitrate estimate
-                if let info = assetInfo, targetSizeMB > 0 {
-                    let kbps = (targetSizeMB * 8 * 1_000_000) / info.duration / 1000
-                    HStack(spacing: 6) {
-                        Image(systemName: "waveform").font(.system(size: 10))
-                        Text("Estimated video bitrate: \(String(format: "%.0f", kbps)) kbps")
-                            .font(.system(size: 11))
-                        Spacer()
-                        if kbps < 500 {
-                            Label("Quality may be low", systemImage: "exclamationmark.triangle.fill")
-                                .font(.system(size: 10, weight: .medium)).foregroundColor(.orange)
-                        }
-                    }
-                    .foregroundColor(.white.opacity(0.4))
-                }
             }
 
             Divider().background(Color.white.opacity(0.08))
 
-            // Resolution reduction toggle
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Reduce Resolution if Needed")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(.white.opacity(0.85))
-                    Text("If the target is very tight, pass 2 will halve the output dimensions.")
+                    Text("Halves output dimensions when target is very tight.")
                         .font(.system(size: 11))
                         .foregroundColor(.white.opacity(0.4))
-                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 Toggle("", isOn: $allowResolutionReduce)
-                    .toggleStyle(.switch)
-                    .tint(.blue)
-                    .labelsHidden()
+                    .toggleStyle(.switch).tint(.blue).labelsHidden()
             }
         }
         .padding(20)
@@ -324,348 +257,88 @@ struct ContentView: View {
         .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Color.white.opacity(0.07), lineWidth: 1))
     }
 
-    // MARK: Encode button
+    // MARK: Queue card
 
-    var encodeButton: some View {
-        let isEncoding: Bool = {
-            if case .encoding = encoder.state { return true }
-            return false
-        }()
-        return Button { startEncoding() } label: {
-            HStack(spacing: 10) {
-                if isEncoding {
-                    ProgressView().scaleEffect(0.7).tint(.white)
-                    Text("Encoding…")
-                } else {
-                    Image(systemName: "bolt.fill")
-                    Text("Quash to \(targetSizeText) MB")
-                }
-            }
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundColor(.white)
-            .frame(maxWidth: .infinity)
-            .frame(height: 48)
-            .background(
-                LinearGradient(colors: [Color(red: 0.2, green: 0.4, blue: 1.0),
-                                        Color(red: 0.5, green: 0.1, blue: 0.9)],
-                               startPoint: .leading, endPoint: .trailing)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .shadow(color: .blue.opacity(0.3), radius: 12, y: 4)
-        }
-        .buttonStyle(.plain)
-        .disabled(isEncoding)
-    }
-
-    // MARK: Progress card
-
-    var progressCard: some View {
-        VStack(alignment: .leading, spacing: 16) {
+    var queueCard: some View {
+        VStack(spacing: 0) {
+            // Header
             HStack {
-                let passLabel = encoder.progress.isCopying
-                    ? "COPYING"
-                    : "PASS \(encoder.progress.passNumber)"
-                Text(passLabel)
+                Text("QUEUE")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.3)).tracking(2)
+                    .foregroundColor(.white.opacity(0.3))
+                    .tracking(2)
                 Spacer()
-                if encoder.hardwareAvailable {
-                    HStack(spacing: 4) {
-                        Image(systemName: "cpu").font(.system(size: 9))
-                        Text("GPU").font(.system(size: 10, weight: .semibold))
-                    }
-                    .foregroundColor(.cyan)
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Color.cyan.opacity(0.12)).clipShape(Capsule())
+                if queue.isProcessing {
+                    Text("\(queue.completedCount)/\(queue.items.count) done")
+                        .font(.system(size: 11))
+                        .foregroundColor(.white.opacity(0.4))
+                }
+                if queue.items.contains(where: { $0.status == .done }) {
+                    Button("Clear Done") { queue.clearCompleted() }
+                        .buttonStyle(GhostButtonStyle())
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 20)
+            .padding(.bottom, 12)
+
+            // Item rows
+            VStack(spacing: 1) {
+                ForEach(queue.items) { item in
+                    QueueItemRow(item: item, onRemove: { queue.removeItem(id: item.id) })
                 }
             }
 
-            // Progress bar — blue/purple for encode, green/cyan for copy
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.08)).frame(height: 6)
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(encoder.progress.isCopying
-                              ? LinearGradient(colors: [.green, .cyan], startPoint: .leading, endPoint: .trailing)
-                              : LinearGradient(colors: [.blue, .purple], startPoint: .leading, endPoint: .trailing))
-                        .frame(width: geo.size.width * (encoder.progress.isCopying
-                                                         ? encoder.progress.copyProgress
-                                                         : encoder.progress.percentComplete), height: 6)
-                        .animation(.easeInOut(duration: 0.3), value: encoder.progress.isCopying
-                                                                       ? encoder.progress.copyProgress
-                                                                       : encoder.progress.percentComplete)
+            Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 20)
+
+            // Start / Cancel All controls
+            HStack(spacing: 12) {
+                if queue.isProcessing {
+                    Button("Cancel All") { queue.cancelAll() }
+                        .buttonStyle(GhostButtonStyle(destructive: true))
+                } else {
+                    let pendingCount = queue.items.filter { $0.status == .pending }.count
+                    Button {
+                        queue.startProcessing()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "bolt.fill")
+                            Text(pendingCount == 1
+                                 ? "Quash 1 file to \(targetSizeText) MB"
+                                 : "Quash \(pendingCount) files to \(targetSizeText) MB")
+                        }
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(
+                            LinearGradient(colors: [Color(red: 0.2, green: 0.4, blue: 1.0),
+                                                    Color(red: 0.5, green: 0.1, blue: 0.9)],
+                                           startPoint: .leading, endPoint: .trailing)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .shadow(color: .blue.opacity(0.3), radius: 8, y: 3)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(pendingCount == 0)
+                    .opacity(pendingCount == 0 ? 0.5 : 1)
                 }
             }
-            .frame(height: 6)
-
-            if encoder.progress.isCopying {
-                // Copy phase: show simple status text
-                Text("Saving to destination…")
-                    .font(.system(size: 11))
-                    .foregroundColor(.white.opacity(0.4))
-            } else {
-                // Encode phase: encoding params + timing stats
-                if encoder.progress.encodeWidth > 0 {
-                    HStack(spacing: 20) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("QUALITY").font(.system(size: 9, weight: .semibold))
-                                .foregroundColor(.white.opacity(0.3)).tracking(1)
-                            Text(String(format: "%.3f", encoder.progress.currentQ))
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.7))
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("RESOLUTION").font(.system(size: 9, weight: .semibold))
-                                .foregroundColor(.white.opacity(0.3)).tracking(1)
-                            Text("\(encoder.progress.encodeWidth)×\(encoder.progress.encodeHeight)")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.7))
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("AUDIO").font(.system(size: 9, weight: .semibold))
-                                .foregroundColor(.white.opacity(0.3)).tracking(1)
-                            Text("\(encoder.progress.audioBitrate) kbps")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.7))
-                        }
-                        Spacer()
-                    }
-                }
-
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(String(format: "%.1f%%", encoder.progress.percentComplete * 100))
-                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                            .foregroundColor(.white)
-                        if encoder.progress.currentFPS > 0 {
-                            HStack(spacing: 4) {
-                                Image(systemName: "film").font(.system(size: 9))
-                                Text(String(format: "%.1f fps", encoder.progress.currentFPS))
-                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            }
-                            .foregroundColor(.blue.opacity(0.8))
-                        }
-                    }
-                    Spacer()
-                    VStack(alignment: .trailing, spacing: 2) {
-                        HStack(spacing: 0) {
-                            Text("Elapsed: ")
-                                .font(.system(size: 11)).foregroundColor(.white.opacity(0.4))
-                            Text(encoder.progress.formattedElapsed)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.4))
-                                .frame(minWidth: 44, alignment: .trailing)
-                        }
-                        HStack(spacing: 0) {
-                            Text("Remaining: ")
-                                .font(.system(size: 11)).foregroundColor(.white.opacity(0.4))
-                            Text(encoder.progress.estimatedSecondsRemaining != nil
-                                 ? encoder.progress.formattedRemaining : "—")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.4))
-                                .frame(minWidth: 44, alignment: .trailing)
-                        }
-                    }
-                }
-
-                Button("Cancel") { encoder.cancel() }.buttonStyle(GhostButtonStyle(destructive: true))
-            }
+            .padding(20)
         }
-        .padding(20)
         .background(Color.white.opacity(0.04))
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Color.white.opacity(0.07), lineWidth: 1))
-    }
-
-    // MARK: Result card
-
-    @ViewBuilder
-    func resultCard(result: EncodingResult) -> some View {
-        switch result {
-        case .success(let url, let sizeMB, let duration, let resolutionScale):
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 10) {
-                    Image(systemName: "checkmark.circle.fill").font(.system(size: 20))
-                        .foregroundStyle(LinearGradient(colors: [.green, .cyan],
-                                                        startPoint: .top, endPoint: .bottom))
-                    Text("Quashed").font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
-                    Spacer()
-                }
-
-                HStack(spacing: 24) {
-                    StatBadge(label: "Final Size",  value: String(format: "%.1f MB", sizeMB))
-                    StatBadge(label: "Time Taken",  value: formatDuration(duration))
-                    StatBadge(label: "Codec",       value: "HEVC / H.265")
-                }
-
-                if resolutionScale < 1.0 {
-                    Label(String(format: "Resolution reduced to %.0f%% to meet target.",
-                                 resolutionScale * 100),
-                          systemImage: "arrow.down.right.and.arrow.up.left")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.orange)
-                        .padding(10)
-                        .background(Color.orange.opacity(0.08))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8)
-                            .strokeBorder(Color.orange.opacity(0.2), lineWidth: 1))
-                }
-
-                HStack(spacing: 10) {
-                    Button("Reveal in Finder") {
-                        NSWorkspace.shared.selectFile(url.path, inFileViewerRootedAtPath: "")
-                    }.buttonStyle(GhostButtonStyle())
-                    Button("Quash Another") { resetState() }.buttonStyle(GhostButtonStyle())
-                }
-            }
-            .padding(20)
-            .background(Color.green.opacity(0.06))
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Color.green.opacity(0.2), lineWidth: 1))
-
-        case .failure(let message):
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    Image(systemName: "xmark.circle.fill").font(.system(size: 20)).foregroundColor(.red)
-                    Text("Encoding Failed").font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
-                }
-                Text(message).font(.system(size: 12)).foregroundColor(.white.opacity(0.5))
-                Button("Try Again") { resetState() }.buttonStyle(GhostButtonStyle())
-            }
-            .padding(20)
-            .background(Color.red.opacity(0.06))
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Color.red.opacity(0.2), lineWidth: 1))
-
-        case .cancelled:
-            HStack(spacing: 12) {
-                Image(systemName: "stop.circle").foregroundColor(.orange)
-                Text("Cancelled").font(.system(size: 13)).foregroundColor(.white.opacity(0.5))
-                Spacer()
-                Button("Start Over") { resetState() }.buttonStyle(GhostButtonStyle())
-            }
-            .padding(16)
-            .background(Color.white.opacity(0.04))
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-
-        case .cancelledWithResult(let url, let sizeMB):
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    Image(systemName: "checkmark.circle").font(.system(size: 20)).foregroundColor(.orange)
-                    Text("Cancelled — Best Result Saved")
-                        .font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
-                    Spacer()
-                }
-                Text(String(format: "Encode was cancelled. Best undershoot (%.1f MB) was saved to the destination.", sizeMB))
-                    .font(.system(size: 12)).foregroundColor(.white.opacity(0.5))
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 10) {
-                    Button("Reveal in Finder") {
-                        NSWorkspace.shared.selectFile(url.path, inFileViewerRootedAtPath: "")
-                    }.buttonStyle(GhostButtonStyle())
-                    Button("Start Over") { resetState() }.buttonStyle(GhostButtonStyle())
-                }
-            }
-            .padding(20)
-            .background(Color.orange.opacity(0.06))
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Color.orange.opacity(0.2), lineWidth: 1))
-        }
     }
 
     // MARK: Actions
 
-    func handleDroppedURL(_ url: URL) {
-        let accessing = url.startAccessingSecurityScopedResource()
-        inputURL   = url
-        assetInfo  = nil
-        probeError = nil
-        isProbing  = true
-        probeTask?.cancel()
-        probeTask = Task { @MainActor in
-            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let (duration, size, _, bitrate) = try await encoder.probeAsset(url)
-                assetInfo = AssetInfo(
-                    duration:             duration,
-                    naturalSize:          size,
-                    estimatedBitrateMbps: Double(bitrate) / 1_000_000,
-                    filename:             url.lastPathComponent
-                )
-            } catch {
-                assetInfo  = nil
-                let ext    = url.pathExtension.uppercased()
-                probeError = ext.isEmpty
-                    ? "This file couldn't be read. Make sure it contains a video track."
-                    : "\(ext) files may not be supported. Try converting to MOV or MP4 first."
-                EncoderSupport.log.error("Probe failed for \(url.lastPathComponent): \(error.localizedDescription)")
-            }
-            isProbing = false
-        }
-    }
-
-    func startEncoding() {
-        guard let inURL = inputURL else { return }
-
-        let panel = NSSavePanel()
-        panel.title               = "Save quashed video"
-        panel.nameFieldStringValue = inURL.deletingPathExtension().lastPathComponent + "_quash.mp4"
-        panel.allowedContentTypes  = [.mpeg4Movie]
-        panel.canCreateDirectories = true
-        panel.directoryURL         = inURL.deletingLastPathComponent()
-        guard panel.runModal() == .OK, let out = panel.url else { return }
-        outputURL = out
-
-        // Start security-scoped access for both URLs and hold it for the
-        // entire encode — encode() is now synchronous (fires Task.detached
-        // internally) so we must not stop access until encoding is done.
-        // We observe encoder.state and stop access when it reaches .done.
-        let inAccessing  = inURL.startAccessingSecurityScopedResource()
-        let outAccessing = out.startAccessingSecurityScopedResource()
-
-        let config = EncodingConfig(
-            targetFileSizeMB:      targetSizeMB,
-            inputURL:              inURL,
-            outputURL:             out,
+    func addURLs(_ urls: [URL]) {
+        queue.addItems(
+            urls: urls,
+            targetSizeMB: targetSizeMB,
             allowResolutionReduce: allowResolutionReduce
         )
-        encoder.encode(config: config)
-
-        // Watch for encode completion: release scopes, clear dock, post notification
-        let capturedIn  = inURL
-        let capturedOut = out
-        let filename    = inURL.lastPathComponent
-        Task { @MainActor in
-            for await state in encoder.$state.values {
-                if case .done(let result) = state {
-                    if inAccessing  { capturedIn.stopAccessingSecurityScopedResource() }
-                    if outAccessing { capturedOut.stopAccessingSecurityScopedResource() }
-                    DockProgress.clear()
-                    switch result {
-                    case .success(_, let sizeMB, let duration, _):
-                        EncodeNotifications.postComplete(sizeMB: sizeMB, duration: duration, filename: filename)
-                    case .failure(let message):
-                        EncodeNotifications.postFailed(filename: filename, message: message)
-                    case .cancelledWithResult(_, let sizeMB):
-                        EncodeNotifications.postCancelledWithResult(sizeMB: sizeMB, filename: filename)
-                    case .cancelled:
-                        break
-                    }
-                    break
-                }
-            }
-        }
-    }
-
-    func resetState() {
-        encoder.state         = .idle
-        inputURL              = nil
-        assetInfo             = nil
-        probeError            = nil
-        outputURL             = nil
-        targetSizeMB          = 100
-        targetSizeText        = "100"
-        allowResolutionReduce = true
     }
 
     // MARK: Helpers
@@ -675,12 +348,190 @@ struct ContentView: View {
          UTType("public.avi") ?? .movie,
          UTType("com.microsoft.windows-media-wmv") ?? .movie]
     }
+}
 
-    func formatDuration(_ s: Double) -> String {
-        let t = Int(s)
-        let h = t / 3600, m = (t % 3600) / 60, sec = t % 60
-        return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec)
-                     : String(format: "%d:%02d", m, sec)
+// MARK: - Queue Item Row
+
+struct QueueItemRow: View {
+    @ObservedObject var item: QueueItem
+    let onRemove: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                // Status icon
+                statusIcon
+                    .frame(width: 20)
+
+                // File name + output path
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.filename)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.white.opacity(0.85))
+                        .lineLimit(1).truncationMode(.middle)
+                    Text(item.outputURL.lastPathComponent)
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.35))
+                        .lineLimit(1).truncationMode(.middle)
+                }
+
+                Spacer()
+
+                // Right-side status / result
+                rightSide
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+
+            // Progress bar (encoding only)
+            if item.status == .encoding {
+                encodeProgressBar
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 12)
+            }
+        }
+        .background(Color.white.opacity(0.02))
+    }
+
+    @ViewBuilder
+    private var statusIcon: some View {
+        switch item.status {
+        case .pending:
+            Image(systemName: "clock")
+                .font(.system(size: 14))
+                .foregroundColor(.white.opacity(0.3))
+        case .encoding:
+            ProgressView()
+                .scaleEffect(0.6)
+                .tint(.blue)
+        case .done:
+            if let result = item.result {
+                switch result {
+                case .success:
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(LinearGradient(colors: [.green, .cyan],
+                                                        startPoint: .top, endPoint: .bottom))
+                case .failure:
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14)).foregroundColor(.red)
+                case .cancelled:
+                    Image(systemName: "stop.circle")
+                        .font(.system(size: 14)).foregroundColor(.orange)
+                case .cancelledWithResult:
+                    Image(systemName: "checkmark.circle")
+                        .font(.system(size: 14)).foregroundColor(.orange)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var rightSide: some View {
+        switch item.status {
+        case .pending:
+            Button { onRemove() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(.white.opacity(0.3))
+                    .padding(6)
+                    .background(Color.white.opacity(0.06))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+
+        case .encoding:
+            VStack(alignment: .trailing, spacing: 2) {
+                if item.progress.isCopying {
+                    Text("Saving…")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.cyan)
+                } else {
+                    Text(String(format: "%.0f%%", item.progress.percentComplete * 100))
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white)
+                    if item.progress.estimatedSecondsRemaining != nil {
+                        Text(item.progress.formattedRemaining + " left")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.35))
+                    }
+                }
+            }
+
+        case .done:
+            if let result = item.result {
+                switch result {
+                case .success(let url, let sizeMB, _, _):
+                    HStack(spacing: 8) {
+                        Text(String(format: "%.1f MB", sizeMB))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.green.opacity(0.9))
+                        Button("Show") {
+                            NSWorkspace.shared.selectFile(url.path, inFileViewerRootedAtPath: "")
+                        }
+                        .buttonStyle(GhostButtonStyle())
+                    }
+                case .cancelledWithResult(let url, let sizeMB):
+                    HStack(spacing: 8) {
+                        Text(String(format: "%.1f MB", sizeMB))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.orange.opacity(0.9))
+                        Button("Show") {
+                            NSWorkspace.shared.selectFile(url.path, inFileViewerRootedAtPath: "")
+                        }
+                        .buttonStyle(GhostButtonStyle())
+                    }
+                case .failure(let msg):
+                    Text(msg)
+                        .font(.system(size: 10))
+                        .foregroundColor(.red.opacity(0.7))
+                        .lineLimit(2)
+                        .frame(maxWidth: 160, alignment: .trailing)
+                case .cancelled:
+                    Text("Cancelled")
+                        .font(.system(size: 11))
+                        .foregroundColor(.white.opacity(0.3))
+                }
+            }
+        }
+    }
+
+    private var encodeProgressBar: some View {
+        let pct = item.progress.isCopying ? item.progress.copyProgress : item.progress.percentComplete
+        return VStack(alignment: .leading, spacing: 6) {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 3).fill(Color.white.opacity(0.08)).frame(height: 4)
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(item.progress.isCopying
+                              ? LinearGradient(colors: [.green, .cyan], startPoint: .leading, endPoint: .trailing)
+                              : LinearGradient(colors: [.blue, .purple], startPoint: .leading, endPoint: .trailing))
+                        .frame(width: geo.size.width * pct, height: 4)
+                        .animation(.easeInOut(duration: 0.3), value: pct)
+                }
+            }
+            .frame(height: 4)
+
+            if !item.progress.isCopying {
+                HStack(spacing: 16) {
+                    Text("Pass \(item.progress.passNumber)")
+                        .font(.system(size: 10)).foregroundColor(.white.opacity(0.3))
+                    if item.progress.encodeWidth > 0 {
+                        Text("\(item.progress.encodeWidth)×\(item.progress.encodeHeight)")
+                            .font(.system(size: 10, design: .monospaced)).foregroundColor(.white.opacity(0.3))
+                        Text("q \(String(format: "%.3f", item.progress.currentQ))")
+                            .font(.system(size: 10, design: .monospaced)).foregroundColor(.white.opacity(0.3))
+                    }
+                    if item.progress.currentFPS > 0 {
+                        Text(String(format: "%.0f fps", item.progress.currentFPS))
+                            .font(.system(size: 10, design: .monospaced)).foregroundColor(.blue.opacity(0.7))
+                    }
+                    Spacer()
+                    Text(item.progress.formattedElapsed)
+                        .font(.system(size: 10, design: .monospaced)).foregroundColor(.white.opacity(0.3))
+                }
+            }
+        }
     }
 }
 

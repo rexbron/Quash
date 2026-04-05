@@ -45,9 +45,12 @@ struct QuashApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
 
-    /// Temp file written during encode for oscillation recovery.
-    nonisolated static let tmpBestURL = FileManager.default.temporaryDirectory
-        .appendingPathComponent("quash_tmp_best.mp4")
+    /// Temp file for oscillation recovery. Per-encode UUID avoids collisions
+    /// when multiple encodes run concurrently.
+    nonisolated static func tmpBestURL(id: UUID) -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("quash_tmp_best_\(id.uuidString).mp4")
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Clean up any temp file orphaned by a previous crash or force-quit.
@@ -69,8 +72,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func cleanUpTempFiles() {
         let fm = FileManager.default
-        if fm.fileExists(atPath: AppDelegate.tmpBestURL.path) {
-            try? fm.removeItem(at: AppDelegate.tmpBestURL)
+        let tmpDir = fm.temporaryDirectory
+        if let contents = try? fm.contentsOfDirectory(atPath: tmpDir.path) {
+            for name in contents where name.hasPrefix("quash_tmp_best_") || name.hasPrefix("quash_work_") {
+                try? fm.removeItem(at: tmpDir.appendingPathComponent(name))
+            }
         }
     }
 }
@@ -145,6 +151,24 @@ enum EncodeNotifications {
         content.sound       = .default
         content.categoryIdentifier = categoryID
         post(content, id: "encode-cancelled")
+    }
+
+    static func postQueueComplete(count: Int) {
+        let content         = UNMutableNotificationContent()
+        content.title       = "Queue Complete"
+        content.body        = count == 1 ? "1 file quashed." : "\(count) files quashed."
+        content.sound       = .default
+        content.categoryIdentifier = categoryID
+        post(content, id: "queue-done")
+    }
+
+    static func postQueueCompleteWithFailures(success: Int, total: Int) {
+        let content         = UNMutableNotificationContent()
+        content.title       = "Queue Complete"
+        content.body        = "\(success) of \(total) files quashed successfully."
+        content.sound       = .defaultCritical
+        content.categoryIdentifier = categoryID
+        post(content, id: "queue-done")
     }
 
     // MARK: Helpers
