@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import Combine
 import AVFoundation
@@ -299,6 +300,10 @@ struct ContentView: View {
                 } else {
                     let pendingCount = queue.items.filter { $0.status == .pending }.count
                     Button {
+                        queue.updatePendingSettings(targetSizeMB: targetSizeMB,
+                                                    allowResolutionReduce: allowResolutionReduce)
+                        let pending = queue.items.filter { $0.status == .pending }
+                        guard acquireOutputDirectoryAccess(for: pending) else { return }
                         queue.startProcessing()
                     } label: {
                         HStack(spacing: 8) {
@@ -339,6 +344,81 @@ struct ContentView: View {
             targetSizeMB: targetSizeMB,
             allowResolutionReduce: allowResolutionReduce
         )
+    }
+
+    /// Ensures every pending item has a security-scoped bookmark for its output directory.
+    ///
+    /// The sandbox blocks creating new files at arbitrary paths even with the
+    /// `com.apple.security.files.user-selected.read-write` entitlement — that grant
+    /// covers only the specific files the user selected, not their parent directories.
+    /// A security-scoped directory bookmark (obtained via NSOpenPanel) extends write
+    /// access to the whole folder, letting the encoder create the output file.
+    ///
+    /// Bookmarks are cached in UserDefaults keyed by directory path, so the panel
+    /// only appears once per unique directory across app launches.
+    ///
+    /// Returns false if the user cancels any panel (caller should not start encoding).
+    @discardableResult
+    func acquireOutputDirectoryAccess(for pendingItems: [QueueItem]) -> Bool {
+        guard !pendingItems.isEmpty else { return true }
+
+        // Group items by their output directory path
+        let grouped = Dictionary(
+            grouping: pendingItems,
+            by: { $0.outputURL.deletingLastPathComponent().standardized.path }
+        )
+
+        // Load persisted bookmarks
+        var stored = (UserDefaults.standard.dictionary(forKey: "outputDirBookmarks")
+                      as? [String: Data]) ?? [:]
+
+        for (dirPath, itemsInDir) in grouped {
+            // Try the cached bookmark first
+            if let data = stored[dirPath] {
+                var stale = false
+                if (try? URL(resolvingBookmarkData: data,
+                             options: .withSecurityScope,
+                             relativeTo: nil,
+                             bookmarkDataIsStale: &stale)) != nil, !stale {
+                    for item in itemsInDir { item.outputDirectoryBookmark = data }
+                    continue
+                }
+                // Stale — drop and re-request
+                stored.removeValue(forKey: dirPath)
+            }
+
+            // Ask the user to grant write access to this directory.
+            // The panel opens pre-navigated to the correct folder; the user just
+            // clicks "Grant Access" without needing to navigate anywhere.
+            let panel = NSOpenPanel()
+            panel.message  = "Quash needs permission to save compressed files in \"\(URL(fileURLWithPath: dirPath).lastPathComponent)\"."
+            panel.prompt   = "Grant Access"
+            panel.canChooseFiles          = false
+            panel.canChooseDirectories    = true
+            panel.canCreateDirectories    = false
+            panel.allowsMultipleSelection = false
+            panel.directoryURL = URL(fileURLWithPath: dirPath)
+
+            guard panel.runModal() == .OK, let grantedURL = panel.url else {
+                return false  // user cancelled — do not start encoding
+            }
+
+            // Create a persistent security-scoped bookmark for the granted directory
+            guard let bookmarkData = try? grantedURL.bookmarkData(
+                options: .withSecurityScope,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            ) else {
+                EncoderSupport.log.warning("acquireOutputDir: could not create bookmark for \(dirPath)")
+                continue
+            }
+
+            stored[grantedURL.standardized.path] = bookmarkData
+            for item in itemsInDir { item.outputDirectoryBookmark = bookmarkData }
+        }
+
+        UserDefaults.standard.set(stored, forKey: "outputDirBookmarks")
+        return true
     }
 
     // MARK: Helpers

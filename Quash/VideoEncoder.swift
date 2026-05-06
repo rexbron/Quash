@@ -294,10 +294,10 @@ final class VideoEncoder: ObservableObject {
 
             var currentQ          = initialQ
             var currentResScale   = 1.0
-            let maxRoundsPerPhase = 3
+            let maxRoundsPerPhase = 6
             let maxPhases         = 4
             let hardCap           = effectiveBytes
-            let softFloor         = effectiveBytes * 0.95
+            let softFloor         = effectiveBytes * 0.90   // accept if within 10% of target
             var finalMB: Double   = 0
             var finalResScale     = 1.0
             var totalPassCount    = 0
@@ -314,6 +314,14 @@ final class VideoEncoder: ObservableObject {
             var bestUndershootMB:    Double = 0
             var bestUndershootScale: Double = 1.0
             var prevRoundBestBytes: Double  = 0
+
+            // Degenerate-case detection: source video is already smaller than the target.
+            // bracketHiVirtual stays true until a real overshoot measurement replaces the
+            // pre-seeded virtual hi=(1.0, sourceSizeEstimate).  If the hi bracket was never
+            // replaced by a real measurement AND the last full round was all undershoots AND
+            // the lo bracket has converged near q=1.0, the source can't fill the target.
+            var bracketHiVirtual       = true
+            var lastRoundAllUndershoot = false
 
             // Sendable result type for withThrowingTaskGroup
             struct PassResult: Sendable {
@@ -333,7 +341,13 @@ final class VideoEncoder: ObservableObject {
                     let phaseExhausted = roundInPhase >= maxRoundsPerPhase && lastWasOvershoot
                     let resFloor = max(0.10, 0.30 * currentResScale)
                     let atFloor  = currentQ <= resFloor && lastWasOvershoot
-                    guard atFloor || phaseExhausted else { break }
+                    // Only drop resolution when bracketHiVirtual is true (no real overshoot
+                    // has been measured yet) OR when we're at the quality floor.
+                    // When bracketHiVirtual is false we have confirmed that the target size IS
+                    // achievable at this resolution — the answer lies in [loQ, hiQ].
+                    // Dropping resolution would throw away a valid bracket and produce a
+                    // lower-quality encode unnecessarily.
+                    guard atFloor || (phaseExhausted && bracketHiVirtual) else { break }
 
                     let qBefore = currentQ
                     currentResScale *= 0.5
@@ -344,6 +358,8 @@ final class VideoEncoder: ObservableObject {
                     bracketHiQ = 1.0; bracketHiSize = max(hardCap * 3.0, scaledEst)
                     loStuckCount = 0; hiStuckCount = 0
                     prevRoundBestBytes = 0
+                    bracketHiVirtual = true       // new phase → hi bracket is virtual again
+                    lastRoundAllUndershoot = false
 
                     let refBytes      = finalMB > 0 ? finalMB * 1_000_000 : effectiveBytes * 3
                     let impliedTarget = effectiveBytes / 0.25
@@ -364,9 +380,21 @@ final class VideoEncoder: ObservableObject {
                                     && abs(finalMB * 1_000_000 - prevRoundBestBytes) < 50_000
 
                 if !droppedResolution {
-                    if roundInPhase >= maxRoundsPerPhase && lastWasOvershoot { break outerLoop }
+                    // Exit on phase exhaustion only when the hi bracket is still virtual —
+                    // meaning we never found a real overshoot and can't prove the target is
+                    // reachable at this resolution.  When bracketHiVirtual is false, let RF
+                    // keep converging; bracketConverged or the hard pass cap will stop it.
+                    if bracketHiVirtual && roundInPhase >= maxRoundsPerPhase && lastWasOvershoot { break outerLoop }
                     if stalledAtTop {
                         EncoderSupport.log.info("Pre-round gate: q at ceiling and stalled — source is smaller than target, accepting \(String(format:"%.2f",finalMB)) MB")
+                        break outerLoop
+                    }
+                    // Source is smaller than target: the hi bracket has never been updated by a
+                    // real overshoot (still the virtual seed), and the entire last round was
+                    // undershoots with the lo bracket already near q=1.0.  No matter how high
+                    // we push q, the encoder can't produce a larger file.
+                    if bracketHiVirtual && lastRoundAllUndershoot && (bracketLoQ ?? 0) >= 0.90 {
+                        EncoderSupport.log.info("Pre-round gate: source is smaller than target (best \(String(format:"%.2f",bestUndershootMB/1_000_000)) MB at q=\(String(format:"%.3f",bracketLoQ ?? 0))) — accepting")
                         break outerLoop
                     }
                     if bracketConverged {
@@ -385,10 +413,42 @@ final class VideoEncoder: ObservableObject {
                 let loQ = bracketLoQ ?? 0.10
                 let hiQ = bracketHiQ ?? 1.0
                 let candidates: [Double]
-                if hwSlots == 1 {
-                    // Regula Falsi interpolation for single-slot machines
-                    if bracketHiSize > bracketLoSize {
-                        let t      = (hardCap - bracketLoSize) / (bracketHiSize - bracketLoSize)
+                if totalPassCount == 0 {
+                    // First probe of the entire encode: use initialQ derived from the source
+                    // bitrate rather than the RF formula.  The seeded bracket has bracketHiSize
+                    // = max(3× target, full source size), which makes the target look like a
+                    // small fraction of the range and drags the first RF probe far too low
+                    // (e.g. q=0.40 when q=0.60 would be the right neighbourhood).  initialQ
+                    // is already computed from the compression ratio and is a much better seed.
+                    candidates = [min(0.95, max(0.10, initialQ))]
+                } else if hwSlots == 1 {
+                    // Regula Falsi interpolation for single-slot machines.
+                    // When the hi bracket is still virtual (no real overshoot measured yet) and
+                    // we've had 2+ consecutive all-undershoot rounds, RF keeps interpolating low
+                    // because it anchors against an unrealistically large size estimate.  Force
+                    // a bisection toward q=1.0 instead so we quickly get a real hi measurement.
+                    if bracketHiVirtual && loStuckCount >= 2 {
+                        let bisect = (loQ + 1.0) / 2.0
+                        let guard_ = max(0.001, (1.0 - loQ) * 0.05)
+                        candidates = [min(0.95, max(loQ + guard_, bisect))]
+                        EncoderSupport.log.info("  bracket hi virtual + stalled — bisecting to q=\(String(format:"%.3f",candidates[0]))")
+                    } else if bracketHiSize > bracketLoSize {
+                        // q→size is approximately exponential for HEVC VBR, so linear
+                        // interpolation between bracket endpoints systematically undershoots
+                        // on a convex curve.  Working in log-size space — where the
+                        // exponential becomes linear — gives much more accurate interpolation
+                        // and cuts the number of passes needed by 1–2 on wide brackets.
+                        // Only use log-space when both endpoints are real measurements;
+                        // the 1-byte seed makes log(bracketLoSize) = 0 which collapses t to 1.
+                        let t: Double
+                        if !bracketHiVirtual && bracketLoSize > hardCap * 0.01 {
+                            let logLo  = log(bracketLoSize)
+                            let logHi  = log(bracketHiSize)
+                            let logCap = log(hardCap)
+                            t = (logCap - logLo) / (logHi - logLo)
+                        } else {
+                            t = (hardCap - bracketLoSize) / (bracketHiSize - bracketLoSize)
+                        }
                         let interp = loQ + t * (hiQ - loQ)
                         let guard_ = max(0.001, (hiQ - loQ) * 0.05)
                         candidates = [min(hiQ - guard_, max(loQ + guard_, interp))]
@@ -533,9 +593,16 @@ final class VideoEncoder: ObservableObject {
 
                 // Tighten bracket from round results
                 if let lq = roundNewLoQ { bracketLoQ = lq; bracketLoSize = roundNewLoSize }
-                if let hq = roundNewHiQ { bracketHiQ = hq; bracketHiSize = roundNewHiSize }
+                if let hq = roundNewHiQ {
+                    bracketHiQ = hq; bracketHiSize = roundNewHiSize
+                    bracketHiVirtual = false   // a real overshoot measurement replaced the seed
+                }
 
-                // Illinois modification: stagnation on one side → halve the other's estimate
+                // Illinois modification: stagnation on one side → halve the other's estimate.
+                // Only applied when both bracket endpoints have real measurements.
+                // When bracketHiVirtual is true the hi side is still the un-measured seed;
+                // halving it would push RF too aggressively and cause wild overshoots.
+                // In that case the bisection logic in candidate generation handles stagnation.
                 if allOvershoot {
                     hiStuckCount += 1; loStuckCount = 0
                     if hiStuckCount >= 2 {
@@ -544,13 +611,16 @@ final class VideoEncoder: ObservableObject {
                     }
                 } else if allUndershoot {
                     loStuckCount += 1; hiStuckCount = 0
-                    if loStuckCount >= 2 && bracketHiQ != nil {
+                    if loStuckCount >= 2 && !bracketHiVirtual && bracketHiQ != nil {
+                        // Illinois: hi side has a real measurement — safe to halve its estimate
                         let halved = bracketHiSize * 0.5
                         if halved > bracketLoSize { bracketHiSize = halved }
                     }
                 } else {
                     loStuckCount = 0; hiStuckCount = 0
                 }
+
+                lastRoundAllUndershoot = allUndershoot
 
                 // Update tracking for next pre-round gate
                 prevRoundBestBytes = finalMB * 1_000_000
@@ -578,29 +648,18 @@ final class VideoEncoder: ObservableObject {
                 }
                 if let tmp = bestUndershootURL, FileManager.default.fileExists(atPath: tmp.path) {
                     let savedMB = bestUndershootMB / 1_000_000
-                    // Try configured output path; fall back to temp if sandbox blocks it.
-                    let destURL: URL
                     do {
                         try? FileManager.default.removeItem(at: config.outputURL)
                         try EncoderSupport.copyFile(from: tmp, to: config.outputURL)
-                        destURL = config.outputURL
+                        try? FileManager.default.removeItem(at: tmp)
+                        EncoderSupport.log.info("Cancel: saved best undershoot \(String(format:"%.2f",savedMB)) MB → \(config.outputURL.lastPathComponent)")
+                        publishState(.done(.cancelledWithResult(outputURL: config.outputURL, sizeMB: savedMB)))
                     } catch {
-                        EncoderSupport.log.warning("Cancel: output write blocked — falling back to temp directory")
-                        let tempOut = FileManager.default.temporaryDirectory
-                            .appendingPathComponent(config.outputURL.lastPathComponent)
-                        do {
-                            try EncoderSupport.copyFile(from: tmp, to: tempOut)
-                            destURL = tempOut
-                        } catch {
-                            try? FileManager.default.removeItem(at: tmp)
-                            EncoderSupport.log.error("Cancel: failed to save undershoot — \(error.localizedDescription)")
-                            publishState(.done(.cancelled))
-                            return
-                        }
+                        try? FileManager.default.removeItem(at: tmp)
+                        EncoderSupport.log.error("Cancel: failed to save undershoot — \(error.localizedDescription)")
+                        publishState(.done(.cancelled))
+                        return
                     }
-                    try? FileManager.default.removeItem(at: tmp)
-                    EncoderSupport.log.info("Cancel: saved best undershoot \(String(format:"%.2f",savedMB)) MB → \(destURL.lastPathComponent)")
-                    publishState(.done(.cancelledWithResult(outputURL: destURL, sizeMB: savedMB)))
                 } else {
                     if let tmp = bestUndershootURL { try? FileManager.default.removeItem(at: tmp) }
                     publishState(.done(.cancelled))
@@ -621,34 +680,17 @@ final class VideoEncoder: ObservableObject {
                 isCopying: true, copyProgress: 0
             ))
 
-            // Attempt to write to the configured output path.
-            // If the sandbox blocks writes to that directory (e.g. file arrived via
-            // URL scheme rather than the file importer), fall back to the system
-            // temp directory and report the temp path in the result.
-            let finalOutputURL: URL
-            do {
-                try EncoderSupport.copyFile(from: srcURL, to: config.outputURL) { pct in
-                    publishProgress(EncodingProgress(
-                        elapsedSeconds: Date().timeIntervalSince(startDate),
-                        isHardwareAccelerated: hwAvailable,
-                        isCopying: true, copyProgress: pct
-                    ))
-                }
-                finalOutputURL = config.outputURL
-            } catch {
-                EncoderSupport.log.warning("Output write blocked (\(error.localizedDescription)) — falling back to temp directory")
-                let tempOut = FileManager.default.temporaryDirectory
-                    .appendingPathComponent(config.outputURL.lastPathComponent)
-                try EncoderSupport.copyFile(from: srcURL, to: tempOut) { pct in
-                    publishProgress(EncodingProgress(
-                        elapsedSeconds: Date().timeIntervalSince(startDate),
-                        isHardwareAccelerated: hwAvailable,
-                        isCopying: true, copyProgress: pct
-                    ))
-                }
-                finalOutputURL = tempOut
-                EncoderSupport.log.info("Result saved to temp: \(tempOut.path)")
+            // Write to the configured output path.
+            // Directory-level sandbox access is granted before encoding starts
+            // (BatchQueue resolves the outputDirectoryBookmark via NSOpenPanel).
+            try EncoderSupport.copyFile(from: srcURL, to: config.outputURL) { pct in
+                publishProgress(EncodingProgress(
+                    elapsedSeconds: Date().timeIntervalSince(startDate),
+                    isHardwareAccelerated: hwAvailable,
+                    isCopying: true, copyProgress: pct
+                ))
             }
+            let finalOutputURL = config.outputURL
             try? FileManager.default.removeItem(at: srcURL)
 
             let finalAttrs  = try FileManager.default.attributesOfItem(atPath: finalOutputURL.path)
@@ -865,10 +907,15 @@ final class VideoEncoder: ObservableObject {
                            let currentBytes = attrs[.size] as? Int64, currentBytes > 0 {
 
                             let alreadyOver = Double(currentBytes) > params.hardCap
-                            let projected   = encodedFraction >= 0.10
+                            // Projection is only reliable once enough of the video is encoded.
+                            // Requiring 40% avoids false aborts from high-complexity opening
+                            // segments that skew the running average.  The 2× multiplier
+                            // reserves early-abort for clear-cut cases; borderline overshoots
+                            // run to completion and give the bracket a real measurement.
+                            let projected   = encodedFraction >= 0.40
                                 ? Double(currentBytes) / encodedFraction
                                 : Double.infinity
-                            let projectedOver = encodedFraction >= 0.10 && projected > params.hardCap * 1.5
+                            let projectedOver = encodedFraction >= 0.40 && projected > params.hardCap * 2.0
 
                             if alreadyOver || projectedOver {
                                 let tag = alreadyOver ? "over" : "projected"
