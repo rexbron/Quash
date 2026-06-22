@@ -2,43 +2,36 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>CFBundleDisplayName</key>
-	<string>Quash H.265 Encoder</string>
-	<key>CFBundleExecutable</key>
-	<string>$(EXECUTABLE_NAME)</string>
-	<key>CFBundleIdentifier</key>
-	<string>HunterCamora.Quash.H265Encoder</string>
-	<key>CFBundleInfoDictionaryVersion</key>
-	<string>6.0</string>
-	<key>CFBundleName</key>
-	<string>H265Encoder</string>
-	<key>CFBundlePackageType</key>
-	<string>APPL</string>
-	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
-	<key>CFBundleVersion</key>
-	<string>1</string>
-	<key>LSMinimumSystemVersion</key>
-	<string>14.0</string>
-	<key>LSApplicationCategoryType</key>
-	<string>public.app-category.video</string>
-	<key>NSHumanReadableCopyright</key>
-	<string>Copyright © 2026. All rights reserved.</string>
-	<key>NSPrincipalClass</key>
-	<string>NSApplication</string>
+	<!--
+	  Only keys NOT produced by GENERATE_INFOPLIST_FILE belong here. Bundle
+	  identifier, version, display name, category, principal class, copyright,
+	  and minimum-system-version are generated from build settings
+	  (PRODUCT_BUNDLE_IDENTIFIER, MARKETING_VERSION, CURRENT_PROJECT_VERSION,
+	  MACOSX_DEPLOYMENT_TARGET, INFOPLIST_KEY_*). Duplicating any of them here
+	  causes a duplicate-Info.plist-key build failure.
+
+	  The app-sandbox / user-selected / bookmarks keys are entitlements, not
+	  Info.plist keys — they live in Quash.entitlements, referenced by
+	  CODE_SIGN_ENTITLEMENTS.
+	-->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>HunterCamera.Quash</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>quash</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSDocumentsFolderUsageDescription</key>
-	<string>H.265 Encoder needs access to read and write video files.</string>
+	<string>Quash needs access to read and write video files.</string>
 	<key>NSDesktopFolderUsageDescription</key>
-	<string>H.265 Encoder needs access to read and write video files on your Desktop.</string>
+	<string>Quash needs access to read and write video files on your Desktop.</string>
 	<key>NSDownloadsFolderUsageDescription</key>
-	<string>H.265 Encoder needs access to read and write video files in Downloads.</string>
-	<key>com.apple.security.app-sandbox</key>
-	<true/>
-	<key>com.apple.security.files.user-selected.read-write</key>
-	<true/>
-	<key>com.apple.security.device.accelerate.graphics</key>
-	<true/>
-	<key>CFBundleURLSchemes</key>
-	<string>quash</string>
+	<string>Quash needs access to read and write video files in Downloads.</string>
 </dict>
 </plist>
