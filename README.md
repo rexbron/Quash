@@ -60,7 +60,7 @@ xcodebuild -project Quash.xcodeproj -scheme Quash -configuration Debug build
 Quash is young. Known gaps:
 
 - The **Finder Quick Action** extension (`QuashAction`) is still a template stub. The handoff logic exists (`Quash/ActionRequestHandler.swift` and the `quash://` URL scheme) but isn't wired into the extension yet.
-- There's no automated test suite yet.
+- Test coverage is still early: unit tests for the sizing math, file handling and queue, plus a few end-to-end encodes. Run them with ⌘U.
 
 Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 

@@ -10,7 +10,7 @@ Guidance for AI coding agents (and humans) working in this repository. Read this
 - Bundle IDs: `HunterCamera.Quash` (app), `HunterCamera.Quash.QuashAction` (extension).
 - `DEVELOPMENT_TEAM` is intentionally empty in the project; set your own team locally and don't commit it.
 
-> **Tests are not wired up yet.** The `Quash` scheme has no test action, and the test targets still reference the app's pre-rename name, `Contrictor` (`TEST_HOST`, `TEST_TARGET_NAME`, and the test bundle IDs). Fix those in `project.xcproj` before adding real tests.
+> The targets are named `Quash` / `QuashTests` / `QuashUITests` / `QuashAction`, and the app module is `Quash` (`@testable import Quash`). The project was once called "Contrictor"; any reference to that name is a leftover.
 
 ## Build / Run / Test
 
@@ -25,15 +25,31 @@ xcodebuild -project Quash.xcodeproj -scheme Quash -configuration Debug build
 # Run unit tests
 xcodebuild -project Quash.xcodeproj -scheme Quash -destination 'platform=macOS' test
 
-# Run a single test
+# Run one suite or test (Swift Testing: suite type name / function name)
 xcodebuild -project Quash.xcodeproj -scheme Quash -destination 'platform=macOS' \
-    test -only-testing:QuashTests/QuashTests/<methodName>
+    test -only-testing:QuashTests/SizingTests
+
+# Skip the slower end-to-end encode tests
+xcodebuild -project Quash.xcodeproj -scheme Quash -destination 'platform=macOS' \
+    test -skip-testing:QuashTests/EncoderIntegrationTests
 
 # Build the Finder Quick Action extension
 xcodebuild -project Quash.xcodeproj -scheme QuashAction -configuration Debug build
 ```
 
-The unit/UI test targets contain Xcode-generated stubs only — there is no real test suite yet. New tests should use Swift Testing (`import Testing`), not XCTest.
+### Tests
+
+`QuashTests` uses Swift Testing (`import Testing`); write new tests the same way, not with XCTest. The tests run inside the app (the test host), so app types are reached with `@testable import Quash`. App types default to `MainActor` isolation but the test target doesn't, so mark suites that touch them `@MainActor`.
+
+- `SizingTests`: container-overhead model, AAC budget snapping, even encode dimensions.
+- `ModelTests`: `EncodingProgress` formatting, `EncoderError` messages.
+- `EncoderSupportTests`: `fileSize` and `copyFile`, including that it clones on APFS (progress reported once, at 1.0).
+- `AppAndQueueTests`: `quash://` parsing and `BatchQueue` bookkeeping.
+- `EncoderIntegrationTests` (tag `integration`, serialized): real encodes of a generated 3-second clip (`TestMedia.makeClip`). They check that the output is HEVC and under the target, the too-small-target error, and the cancellation contract. They take a few seconds and use the hardware encoder.
+
+The convergence loop itself (`encodeBody`) is only covered end to end. Pulling candidate selection and bracket updates into pure functions would allow direct unit tests.
+
+`QuashUITests` holds Xcode's UI-test templates and isn't in the `Quash` scheme's test action.
 
 ## Architecture
 

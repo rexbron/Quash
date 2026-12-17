@@ -1,13 +1,13 @@
 //
-//  ContrictorUITestsLaunchTests.swift
-//  ContrictorUITests
+//  QuashUITestsLaunchTests.swift
+//  QuashUITests
 //
 //  Created by Andrew Hunter on 2026-03-18.
 //
 
 import XCTest
 
-final class ContrictorUITestsLaunchTests: XCTestCase {
+final class QuashUITestsLaunchTests: XCTestCase {
 
     override class var runsForEachTargetApplicationUIConfiguration: Bool {
         true

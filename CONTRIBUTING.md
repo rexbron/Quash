@@ -20,11 +20,13 @@ Please don't attach videos you don't have the rights to share.
 3. Under *Signing & Capabilities*, pick your own development team for the **Quash** and **QuashAction** targets. **Don't commit that change.** The project keeps `DEVELOPMENT_TEAM` empty on purpose.
 4. Build and run with ⌘R.
 
-Before opening a pull request, make sure the app builds without new warnings:
+Before opening a pull request, make sure the app builds without new warnings and the tests pass (⌘U in Xcode, or):
 
 ```bash
-xcodebuild -project Quash.xcodeproj -scheme Quash -configuration Debug build
+xcodebuild -project Quash.xcodeproj -scheme Quash -destination 'platform=macOS' test
 ```
+
+Add tests for new logic. Use Swift Testing, and see the Tests section in [AGENTS.md](AGENTS.md).
 
 ## Read AGENTS.md first
 
@@ -44,7 +46,6 @@ If you change the convergence loop, include before/after logs (pass count and fi
 - Prefer async/await over Combine for new code.
 - Avoid force unwrapping.
 - Comment the *why* of non-obvious logic, especially anything tuned from measurement.
-- Write new tests with Swift Testing (`import Testing`).
 
 ## Pull requests
 
