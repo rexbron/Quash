@@ -9,7 +9,7 @@ Open an issue with:
 - your macOS version and Mac model (chip matters: base / Pro / Max / Ultra, or Intel)
 - the source video's format, resolution, duration, and size, plus the target size you chose
 - what happened versus what you expected
-- the log: open **Window → Show Log** (⇧⌘L), click **Copy**, and paste it into the issue
+- the log: open **Window → Show Log** (⇧⌘L), click **Copy**, and paste it into the issue. See [Getting logs](README.md#getting-logs) for other ways to get it, and check it for file names you'd rather not share.
 
 Please don't attach videos you don't have the rights to share.
 

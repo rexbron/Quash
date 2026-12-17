@@ -28,6 +28,45 @@ Quash re-encodes video to HEVC (H.265) so it lands just under the size you ask f
 
 Each output is saved next to its source as `<name>_quash.mp4` (or `_quash_2.mp4`, and so on, if that name is taken).
 
+## Getting logs
+
+Quash logs each step of an encode: the source details, the audio and video budgets, the quality and file size of every trial pass, early aborts, and errors. If something goes wrong, the log usually shows why. Please include it when you report a bug.
+
+> **Before sharing a log:** it contains the names of your video files and the folders they're in. Look it over before posting it publicly.
+
+### In the app (easiest)
+
+1. Choose **Window → Show Log** (⇧⌘L). Quash records log messages from launch even while this window is closed.
+2. Leave the filter on **All**. Use the search field to narrow things down if you like.
+3. Click **Copy** to put the log on the clipboard, then paste it into your bug report. Copy only includes the entries currently shown, so clear the search first.
+
+The in-app log keeps the most recent 2,000 messages and is cleared when Quash quits. Copy it before quitting, or use one of the methods below.
+
+### Console.app
+
+Quash also writes to the macOS unified log under the subsystem `HunterCamera.Quash`.
+
+1. Open **Console** (in /Applications/Utilities), select your Mac in the sidebar, and click **Start**.
+2. Type `subsystem:HunterCamera.Quash` in the search field and press Return.
+3. Choose **Action → Include Info Messages** and **Action → Include Debug Messages**. Without these, Console shows only errors.
+4. Reproduce the problem, then select the messages and choose **Edit → Copy**.
+
+### Terminal
+
+Stream messages live while you reproduce the problem (press Control-C to stop):
+
+```bash
+/usr/bin/log stream --level debug --predicate 'subsystem == "HunterCamera.Quash"' | tee quash.log
+```
+
+Or fetch recent messages after the fact:
+
+```bash
+/usr/bin/log show --last 1h --info --debug --predicate 'subsystem == "HunterCamera.Quash"' > quash.log
+```
+
+macOS keeps info and debug messages only for a short time. It keeps errors longer. If `log show` comes back nearly empty, use `log stream` and reproduce the problem again. Use the full path `/usr/bin/log`: in zsh, the default macOS shell, a plain `log` runs a different, built-in command.
+
 ## How it works
 
 HEVC has no "make it exactly this big" setting. Average-bitrate mode overshoots or undershoots depending on content, and Apple's hardware encoder treats it as a hard ceiling. So Quash uses the encoder's constant-quality mode and searches for the right quality value:
