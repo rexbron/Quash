@@ -6,15 +6,17 @@ Guidance for AI coding agents (and humans) working in this repository. Read this
 
 **Quash** — macOS SwiftUI app that re-encodes video to HEVC (H.265) at a user-specified target file size, using VideoToolbox + AVFoundation hardware encoding. Sandboxed, with a Finder Quick Action extension (work in progress).
 
-- Minimum macOS: 15.7. Requires Xcode 26 or later (Swift 6.2 features: default `MainActor` isolation, `nonisolated` types).
-- Bundle ID: `HunterCamora.Quash.H265Encoder`.
+- Minimum macOS: 15.7. Requires Xcode 27 or later: the project uses the Xcode 27 `project.xcproj` format, and the code relies on Swift 6.2 features (default `MainActor` isolation, `nonisolated` types).
+- Bundle IDs: `HunterCamera.Quash` (app), `HunterCamera.Quash.QuashAction` (extension).
 - `DEVELOPMENT_TEAM` is intentionally empty in the project; set your own team locally and don't commit it.
 
-> `Quash.xcodeproj` still carries the legacy `productName = Contrictor` for the main app target and tests — that is the underlying target name in the pbxproj even though display names are `Quash` / `QuashTests` / `QuashUITests`. Don't "fix" this without updating the pbxproj's product references too.
+> **Tests are not wired up yet.** The `Quash` scheme has no test action, and the test targets still reference the app's pre-rename name, `Contrictor` (`TEST_HOST`, `TEST_TARGET_NAME`, and the test bundle IDs). Fix those in `project.xcproj` before adding real tests.
 
 ## Build / Run / Test
 
-Xcode project, not SwiftPM. Source folders are Xcode *synchronized groups*: any file placed in `Quash/` becomes part of the app target (including non-Swift files, which get copied into the bundle).
+Xcode project, not SwiftPM. The project file is `Quash.xcodeproj/project.xcproj`, a readable JSON-style file (trailing commas allowed) introduced in Xcode 27. There is no `project.pbxproj`. Edit `project.xcproj` directly or through Xcode; targets are referenced by name.
+
+Source folders are synchronized folders: any file placed in `Quash/` becomes part of the app target (non-Swift files get copied into the bundle) unless it's listed under `membership-exceptions` in `project.xcproj`.
 
 ```bash
 # Build the app (Debug)

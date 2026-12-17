@@ -15,7 +15,7 @@ Please don't attach videos you don't have the rights to share.
 
 ## Development setup
 
-1. Install Xcode 26 or later. Quash targets macOS 15.7+.
+1. Install Xcode 27 or later; the project file uses the Xcode 27 `project.xcproj` format. Quash targets macOS 15.7+.
 2. Clone the repo and open `Quash.xcodeproj`.
 3. Under *Signing & Capabilities*, pick your own development team for the **Quash** and **QuashAction** targets. **Don't commit that change.** The project keeps `DEVELOPMENT_TEAM` empty on purpose.
 4. Build and run with ⌘R.

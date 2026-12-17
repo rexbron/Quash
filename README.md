@@ -41,7 +41,7 @@ HEVC has no "make it exactly this big" setting. Average-bitrate mode overshoots 
 
 ## Building from source
 
-You'll need Xcode 26 or later.
+You'll need Xcode 27 or later. The project uses Xcode 27's `project.xcproj` format.
 
 ```bash
 git clone https://github.com/rexbron/Quash.git
