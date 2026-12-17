@@ -1,0 +1,26 @@
+# Private AI-assistant state (local settings, worktrees, session data).
+# Shared agent guidance lives in AGENTS.md / CLAUDE.md at the repo root.
+.claude/
+CLAUDE.local.md
+
+# macOS
+.DS_Store
+
+# Xcode per-user state
+xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+
+# Build output
+build/
+DerivedData/
+*.xcarchive
+*.dSYM
+*.dSYM.zip
+*.ipa
+*.app
+*.appex
+
+# Swift Package Manager (if packages are added later)
+.swiftpm/
+.build/

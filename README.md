@@ -1,0 +1,69 @@
+# Quash
+
+**Shrink videos to an exact file size on your Mac.**
+
+Quash re-encodes video to HEVC (H.265) so it lands just under the size you ask for — 25 MB for an email attachment, 100 MB for an upload limit, whatever you need. It uses the Mac's hardware video encoder, so it's fast and stays out of your way.
+
+## Features
+
+- **Hit a target size.** Type a size or pick a preset (25 – 500 MB). Quash searches for the highest quality that fits, typically finishing within 10% under the target.
+- **Hardware accelerated.** Uses VideoToolbox's hardware HEVC encoder. On Max and Ultra chips it runs several trial encodes in parallel to converge faster.
+- **Batch queue.** Drop in as many files as you like; they're processed one after another.
+- **Optional resolution reduction.** When a target is too small to reach at full resolution, Quash can step down to ½, ¼ or ⅛ size instead of producing a blocky mess.
+- **Audio always kept.** AAC audio gets a share of the budget (64–160 kbps) and is never dropped.
+- **Cancel keeps your progress.** Cancelling a long encode saves the best under-target attempt so far.
+- **Stays out of the way.** Progress in the Dock, a notification when each file finishes, and a log window (⇧⌘L) if you want the details.
+- **Sandboxed.** Quash only touches the files you choose and the folders you grant it.
+
+## Requirements
+
+- macOS 15.7 or later
+- A Mac with hardware HEVC encoding (any Apple silicon Mac, and most Intel Macs from 2017 on). Software encoding works as a fallback but is much slower.
+
+## Using Quash
+
+1. Drop video files onto the window, or click **Browse Files**.
+2. Set the **Target File Size** and choose whether Quash may **Reduce Resolution if Needed**.
+3. Click **Quash**. The first time you save into a folder, macOS asks you to grant access to it. That's the sandbox; Quash remembers the grant.
+
+Each output is saved next to its source as `<name>_quash.mp4` (or `_quash_2.mp4`, and so on, if that name is taken).
+
+## How it works
+
+HEVC has no "make it exactly this big" setting. Average-bitrate mode overshoots or undershoots depending on content, and Apple's hardware encoder treats it as a hard ceiling. So Quash uses the encoder's constant-quality mode and searches for the right quality value:
+
+1. Subtract the MP4 container overhead and the audio budget to get the video byte budget.
+2. Make a first guess at quality from the source's bitrate.
+3. Encode, measure the real size, and narrow the search with a [Regula Falsi](https://en.wikipedia.org/wiki/Regula_falsi) bracket (Illinois variant, interpolating in log-size space). Passes that are clearly going to overshoot are stopped early.
+4. Stop when a pass lands between 90% and 100% of the target, then copy the best result into place. The copy is an instant APFS clone when possible.
+
+[AGENTS.md](AGENTS.md) documents the algorithm and its invariants in detail.
+
+## Building from source
+
+You'll need Xcode 26 or later.
+
+```bash
+git clone https://github.com/rexbron/Quash.git
+cd Quash
+open Quash.xcodeproj
+```
+
+In Xcode, select the **Quash** target → *Signing & Capabilities* and choose your own team, then press ⌘R. From the command line:
+
+```bash
+xcodebuild -project Quash.xcodeproj -scheme Quash -configuration Debug build
+```
+
+## Project status
+
+Quash is young. Known gaps:
+
+- The **Finder Quick Action** extension (`QuashAction`) is still a template stub. The handoff logic exists (`Quash/ActionRequestHandler.swift` and the `quash://` URL scheme) but isn't wired into the extension yet.
+- There's no automated test suite yet.
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+Copyright 2026 Andrew Hunter. Licensed under the [Apache License, Version 2.0](LICENSE).
