@@ -17,8 +17,9 @@ Quash re-encodes video to HEVC (H.265) so it lands just under the size you ask f
 
 ## Requirements
 
-- macOS 15.7 or later
-- A Mac with hardware HEVC encoding (any Apple silicon Mac, and most Intel Macs from 2017 on). Software encoding works as a fallback but is much slower.
+- macOS 15.7 or later.
+
+Every Mac that can run macOS 15.7 has a hardware HEVC encoder, and Quash uses it automatically. If the hardware encoder isn't available, Quash falls back to Apple's software HEVC encoder. That still hits the target size, but it's much slower: about 4× in our tests.
 
 ## Using Quash
 

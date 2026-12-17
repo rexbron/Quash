@@ -45,7 +45,7 @@ xcodebuild -project Quash.xcodeproj -scheme QuashAction -configuration Debug bui
 - `ModelTests`: `EncodingProgress` formatting, `EncoderError` messages.
 - `EncoderSupportTests`: `fileSize` and `copyFile`, including that it clones on APFS (progress reported once, at 1.0).
 - `AppAndQueueTests`: `quash://` parsing and `BatchQueue` bookkeeping.
-- `EncoderIntegrationTests` (tag `integration`, serialized): real encodes of a generated 3-second clip (`TestMedia.makeClip`). They check that the output is HEVC and under the target, the too-small-target error, and the cancellation contract. They take a few seconds and use the hardware encoder.
+- `EncoderIntegrationTests` (tag `integration`, serialized): real encodes of a generated 3-second clip (`TestMedia.makeClip`). They check that the output is HEVC and under the target with the hardware encoder required and with software forced, the too-small-target error, and the cancellation contract. The hardware test is skipped on Macs without a hardware HEVC encoder. They take a few seconds and use the hardware encoder.
 
 The convergence loop itself (`encodeBody`) is only covered end to end. Pulling candidate selection and bracket updates into pure functions would allow direct unit tests.
 
@@ -95,6 +95,8 @@ Key invariants — break these and convergence regresses:
 **Early abort.** Inside each pass, every 100 frames it checks (a) on-disk bytes already > `hardCap`, or (b) projected final size > 2·`hardCap` once `encodedFraction ≥ 0.40`. The 40%/2× thresholds are intentionally conservative — tighter values caused false aborts on high-complexity opening segments. `runPipeline` returns `PipelineOutcome.abortedEarly(frames:bytes:)` and the round projects the full size from it so the bracket still gets a measurement.
 
 **Pump loop.** `runPipeline`'s read/write pump must `Task.sleep` whenever no I/O happened that iteration (the `didWork` flag). Narrower "sleep when no track is ready" conditions hot-spin with no audio track or after audio drains, starving the shared HW encoder (60 → 10 fps with parallel passes). Preserve `didWork`.
+
+**Encoder selection.** `EncodingConfig.encoder` (`EncoderPreference`) chooses the backend: `.automatic` (the app's default: hardware if available, else Apple's software HEVC encoder), `.requireHardware`, or `.software`. The choice is passed as an *encoder specification* (`AVVideoEncoderSpecificationKey` with the VideoToolbox `RequireHardwareAccelerated…` / `EnableHardwareAccelerated…` keys). Don't use the compression property `kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder` for this: it's read-only and only reports which encoder is in use. The software encoder honours `Quality` too, so the size search works on both.
 
 **Hardware slot count.** `BatchQueue.independentVEECount()` maps the chip family from `sysctlbyname("machdep.cpu.brand_string")` → base/Pro=1, Max=2, Ultra=4. Don't count via `VTCompressionSessionCreate`: VT time-shares one engine across many sessions, so that overcounts.
 

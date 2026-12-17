@@ -12,6 +12,46 @@ nonisolated struct EncodingConfig: Sendable {
     var inputURL:              URL
     var outputURL:             URL
     var allowResolutionReduce: Bool = false
+    var encoder:               EncoderPreference = .automatic
+}
+
+/// Which HEVC encoder VideoToolbox may use.
+nonisolated enum EncoderPreference: Sendable, CustomStringConvertible {
+    /// Hardware when available, otherwise Apple's software encoder. What the app uses.
+    case automatic
+    /// Hardware only — the encode fails if no hardware encoder is available.
+    case requireHardware
+    /// Software only, even when hardware is available.
+    case software
+
+    /// Whether encodes with this preference run on the hardware encoder.
+    var usesHardware: Bool {
+        switch self {
+        case .automatic:       EncoderSupport.hardwareHEVCAvailable
+        case .requireHardware: true
+        case .software:        false
+        }
+    }
+
+    /// VideoToolbox encoder specification for AVAssetWriter's `AVVideoEncoderSpecificationKey`.
+    var encoderSpecification: [String: Any]? {
+        switch self {
+        case .automatic:
+            nil
+        case .requireHardware:
+            [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
+        case .software:
+            [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: false]
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .automatic:       "automatic"
+        case .requireHardware: "hardware"
+        case .software:        "software"
+        }
+    }
 }
 
 // MARK: - Encoding Progress
@@ -69,7 +109,8 @@ nonisolated struct PipelineParams: Sendable {
     let resolutionScale: Double   // 1.0 = full, 0.5 = half linear dims
     let fpsInt:          Int
     let totalFrames:     Int
-    let hwAvail:         Bool
+    let encoder:         EncoderPreference
+    let hwAvail:         Bool     // for progress reporting
     let cancelFlag:      CancelFlag
     let startDate:       Date
     let passNumber:      Int
@@ -160,7 +201,7 @@ final class VideoEncoder: ObservableObject {
         let audioTrack     = hasAudio ? (4 * audioPackets + 4 * durationSeconds + 600) : 0
 
         let overhead = (fixedAtoms + videoTrack + audioTrack) * 1.10
-        EncoderSupport.log.info("Container overhead: \(String(format:"%.1f",overhead/1024)) KB (video \(String(format:"%.1f",videoTrack/1024)) KB, audio \(String(format:"%.1f",audioTrack/1024)) KB, +10%%)")
+        EncoderSupport.log.info("Container overhead: \(String(format:"%.1f",overhead/1024)) KB (video \(String(format:"%.1f",videoTrack/1024)) KB, audio \(String(format:"%.1f",audioTrack/1024)) KB, +10%)")
         return overhead
     }
 
@@ -210,7 +251,7 @@ final class VideoEncoder: ObservableObject {
         }
 
         let fm          = FileManager.default
-        let hwAvailable = EncoderSupport.hardwareHEVCAvailable
+        let hwAvailable = config.encoder.usesHardware
         let encodeID    = UUID()
         func workURL(slot: Int) -> URL {
             fm.temporaryDirectory.appendingPathComponent("quash_work_\(encodeID.uuidString)_\(slot).mp4")
@@ -449,6 +490,7 @@ final class VideoEncoder: ObservableObject {
                             resolutionScale: currentResScale,
                             fpsInt:          fpsInt,
                             totalFrames:     totalFrames,
+                            encoder:         config.encoder,
                             hwAvail:         hwAvailable,
                             cancelFlag:      cancelFlag,
                             startDate:       roundStart,
@@ -493,7 +535,7 @@ final class VideoEncoder: ObservableObject {
                 for result in roundResults {
                     let isOvershoot = result.bytes > hardCap
                     let pct = ((result.bytes / targetBytes) - 1.0) * 100
-                    EncoderSupport.log.info("  q=\(String(format:"%.3f",result.q)) → \(String(format:"%.2f",result.bytes/1_000_000)) MB (\(String(format:"%+.1f",pct))%%) \(isOvershoot ? "OVER" : "under")")
+                    EncoderSupport.log.info("  q=\(String(format:"%.3f",result.q)) → \(String(format:"%.2f",result.bytes/1_000_000)) MB (\(String(format:"%+.1f",pct))%) \(isOvershoot ? "OVER" : "under")")
 
                     if isOvershoot {
                         if roundNewHi == nil { roundNewHi = result }   // results are sorted by q
@@ -626,7 +668,7 @@ final class VideoEncoder: ObservableObject {
     ) async throws -> PipelineOutcome {
 
         let tag = "[Pass \(params.passNumber)]"
-        EncoderSupport.log.info("\(tag) \(params.width)×\(params.height) q=\(String(format:"%.3f",params.qualityQ)) audio=\(Int(params.audioBps/1000))kbps hw=\(params.hwAvail)")
+        EncoderSupport.log.info("\(tag) \(params.width)×\(params.height) q=\(String(format:"%.3f",params.qualityQ)) audio=\(Int(params.audioBps/1000))kbps encoder=\(params.encoder)")
 
         let asset = AVURLAsset(url: params.inputURL)
 
@@ -664,22 +706,25 @@ final class VideoEncoder: ObservableObject {
         // VBR quality mode is the single lever. Do NOT add AverageBitRate: Apple's HW
         // HEVC encoder treats it as a hard ceiling that overrides Quality, breaking the
         // monotonic q→size mapping the Regula Falsi loop depends on.
-        var compressionProps: [String: Any] = [
+        let compressionProps: [String: Any] = [
             kVTCompressionPropertyKey_Quality as String: params.qualityQ,
             AVVideoMaxKeyFrameIntervalKey:               VideoEncoder.keyInterval,
             AVVideoExpectedSourceFrameRateKey:           params.fpsInt,
             AVVideoAllowFrameReorderingKey:              true,
         ]
-        if params.hwAvail {
-            compressionProps[kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder as String] = true
-        }
-
-        let writerVideo = AVAssetWriterInput(mediaType: .video, outputSettings: [
+        var videoSettings: [String: Any] = [
             AVVideoCodecKey:                 AVVideoCodecType.hevc,
             AVVideoWidthKey:                 params.width,
             AVVideoHeightKey:                params.height,
             AVVideoCompressionPropertiesKey: compressionProps,
-        ])
+        ]
+        // Encoder choice goes in the encoder *specification*. (The compression property
+        // UsingHardwareAcceleratedVideoEncoder is read-only and can't select an encoder.)
+        if let spec = params.encoder.encoderSpecification {
+            videoSettings[AVVideoEncoderSpecificationKey] = spec
+        }
+
+        let writerVideo = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         writerVideo.expectsMediaDataInRealTime = false
         writerVideo.transform = try await videoTrack.load(.preferredTransform)
         writer.add(writerVideo)
@@ -783,7 +828,7 @@ final class VideoEncoder: ObservableObject {
                         let projectedOver = encodedFraction >= 0.40 && projected > params.hardCap * 2.0
 
                         if alreadyOver || projectedOver {
-                            EncoderSupport.log.info("\(tag) Early abort (\(alreadyOver ? "over" : "projected")): current=\(String(format:"%.2f",Double(currentBytes)/1_000_000))MB projected=\(String(format:"%.2f",projected/1_000_000))MB cap=\(String(format:"%.2f",params.hardCap/1_000_000))MB \(String(format:"%.0f",(1 - encodedFraction)*100))%% remaining")
+                            EncoderSupport.log.info("\(tag) Early abort (\(alreadyOver ? "over" : "projected")): current=\(String(format:"%.2f",Double(currentBytes)/1_000_000))MB projected=\(String(format:"%.2f",projected/1_000_000))MB cap=\(String(format:"%.2f",params.hardCap/1_000_000))MB \(String(format:"%.0f",(1 - encodedFraction)*100))% remaining")
                             abandon()
                             return .abortedEarly(frames: frames, bytes: currentBytes)
                         }

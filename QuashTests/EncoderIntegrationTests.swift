@@ -18,15 +18,32 @@ final class EncoderIntegrationTests {
         try await TestMedia.makeClip(at: source)
     }
 
-    @Test("Output is HEVC, under the target size, and the same length")
-    func hitsTargetSize() async throws {
+    /// Requiring hardware makes VideoToolbox fail rather than silently fall back,
+    /// so a pass here proves the hardware encoder was used.
+    @Test("Hardware encoder: output is HEVC, under the target size, and the same length",
+          .enabled(if: EncoderSupport.hardwareHEVCAvailable, "This Mac has no hardware HEVC encoder"))
+    func hitsTargetSizeHardware() async throws {
+        try await expectHitsTargetSize(using: .requireHardware)
+    }
+
+    /// The fallback for Macs (or VMs) without a hardware encoder. Forcing software
+    /// also checks that the software encoder honours the Quality setting the size
+    /// search depends on.
+    @Test("Software encoder: output is HEVC, under the target size, and the same length")
+    func hitsTargetSizeSoftware() async throws {
+        try await expectHitsTargetSize(using: .software)
+    }
+
+    private func expectHitsTargetSize(using preference: EncoderPreference) async throws {
         let sourceBytes = try #require(EncoderSupport.fileSize(source))
         let targetMB = Double(sourceBytes) * 0.4 / 1_000_000
         let output = dir.file("out.mp4")
 
         let encoder = VideoEncoder()
-        encoder.encode(config: EncodingConfig(targetFileSizeMB: targetMB, inputURL: source, outputURL: output))
+        encoder.encode(config: EncodingConfig(targetFileSizeMB: targetMB, inputURL: source,
+                                              outputURL: output, encoder: preference))
         let result = try await encoder.waitForResult()
+        #expect(encoder.progress.isHardwareAccelerated == preference.usesHardware)
 
         guard case .success(let url, let sizeMB, _, _) = result else {
             Issue.record("Expected success, got \(result)")
