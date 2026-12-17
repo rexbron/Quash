@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import Combine
-import VideoToolbox
+import CoreGraphics
 
 // MARK: - Queue Item
 
@@ -16,11 +16,13 @@ final class QueueItem: ObservableObject, Identifiable {
     @Published var status: QueueItemStatus = .pending
     @Published var progress = EncodingProgress()
     @Published var result: EncodingResult? = nil
+    /// Cancel requested; the encoder is wrapping up (possibly saving a partial result).
+    @Published var isCancelling = false
 
-    /// Security-scoped bookmark for the output file's parent directory.
-    /// Resolved by ContentView before encoding starts; gives the encoder
-    /// write access to create the output file inside a sandboxed directory.
-    var outputDirectoryBookmark: Data? = nil
+    /// Security-scoped URL for the output file's parent directory, resolved from a
+    /// bookmark by ContentView before encoding starts. Gives the encoder write
+    /// access to create the output file inside a sandboxed directory.
+    var outputDirectoryURL: URL? = nil
 
     // Asset metadata populated during probe
     var filename: String { inputURL.lastPathComponent }
@@ -48,77 +50,43 @@ enum QueueItemStatus: Equatable {
 final class BatchQueue: ObservableObject {
 
     @Published var items: [QueueItem] = []
-    @Published var isProcessing = false
-    /// Number of hardware encoder slots available — used for parallel passes within one file.
-    @Published private(set) var hwSlots = 1
-    /// Always 1: files are processed sequentially; hwSlots is used for intra-file parallelism.
-    let maxConcurrent = 1
-
-    private var activeEncoders:  [UUID: VideoEncoder]  = [:]
-    private var activeTasks:     [UUID: Task<Void, Never>] = [:]
-    private var progressSinks:   [UUID: AnyCancellable] = [:]
-    /// Active security-scoped directory URLs that must be stopped when an item finishes or is cancelled.
-    private var activeDirURLs:   [UUID: URL] = [:]
-
+    @Published var isProcessing = false {
+        didSet { updateDockProgress() }
+    }
+    /// Number of hardware encoder slots — used for parallel passes within one file.
+    /// Files themselves are processed one at a time.
+    let hwSlots: Int
     /// True when hardware HEVC encoding is available.
-    private(set) var hardwareAvailable = false
+    let hardwareAvailable = EncoderSupport.hardwareHEVCAvailable
+
+    /// Everything held for the one item currently encoding; released together.
+    private struct ActiveJob {
+        let encoder: VideoEncoder
+        var watcher: Task<Void, Never>?
+        var progressSink: AnyCancellable?
+        let outputDirURL: URL?          // security-scoped, started
+        let inputURL: URL?              // security-scoped, started
+    }
+    private var activeJobs: [UUID: ActiveJob] = [:]
+
+    /// Files finished / succeeded since the last startProcessing() — for the summary notification.
+    private var runFinished  = 0
+    private var runSucceeded = 0
 
     init() {
-        let (hw, maxHW) = BatchQueue.detectHardwareCapacity()
-        hardwareAvailable = hw
-        hwSlots = maxHW
-        EncoderSupport.log.info("BatchQueue: hw=\(hw) hwSlots=\(maxHW)")
+        hwSlots = hardwareAvailable ? BatchQueue.independentVEECount() : 1
+        EncoderSupport.log.info("BatchQueue: hw=\(hardwareAvailable) hwSlots=\(hwSlots)")
     }
 
     // MARK: - Hardware capacity detection
 
-    /// Returns (hardwareAvailable, independentVEECount).
+    /// Number of physically independent Video Encode Engines, from the chip brand string.
     ///
-    /// hwSlots maps to the number of independent Video Encode Engines on the chip.
-    /// VTCompressionSession session-count probing is intentionally NOT used here: VT
-    /// accepts many sessions on a single VEE by time-sharing, so the probe would
-    /// over-count. Time-shared sessions each run at 1/N bandwidth; early-aborting
-    /// sessions do NOT release their pre-allocated time-slice to the survivor.
-    /// Result: N parallel sessions take N× longer per round, cancelling out the
-    /// bracket-collapse benefit.  The correct parallel degree is the number of
-    /// *physically independent* VEEs, derived from the chip marketing name.
+    /// VTCompressionSession session-count probing is intentionally NOT used: VT accepts
+    /// many sessions on a single VEE by time-sharing, so it over-counts. Time-shared
+    /// sessions each run at 1/N bandwidth, cancelling out the bracket-collapse benefit.
     ///
-    /// Apple Silicon VEE counts (from Apple tech specs):
-    ///   Base (M1/M2/M3/M4)      → 1 VEE → hwSlots = 1
-    ///   Pro  (M1–M4 Pro)        → 1 VEE → hwSlots = 1  (higher throughput, same count)
-    ///   Max  (M1–M4 Max)        → 2 VEE → hwSlots = 2
-    ///   Ultra (M1–M3 Ultra)     → 4 VEE → hwSlots = 4  (two Max dies via UltraFusion)
-    ///
-    /// Intel Macs with hardware HEVC → 1 VEE → hwSlots = 1
-    private static func detectHardwareCapacity() -> (Bool, Int) {
-        // Step 1: confirm hardware HEVC encode is available at all.
-        var probe: VTCompressionSession?
-        let probeStatus = VTCompressionSessionCreate(
-            allocator: nil, width: 1920, height: 1080,
-            codecType: kCMVideoCodecType_HEVC,
-            encoderSpecification: [
-                kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true
-            ] as CFDictionary,
-            imageBufferAttributes: nil,
-            compressedDataAllocator: nil,
-            outputCallback: nil, refcon: nil,
-            compressionSessionOut: &probe)
-        if let s = probe { VTCompressionSessionInvalidate(s) }
-
-        guard probeStatus == noErr else {
-            // No hardware HEVC — software only, always single-pass RF.
-            EncoderSupport.log.info("Hardware HEVC unavailable (status \(probeStatus)) — software RF, hwSlots=1")
-            return (false, 1)
-        }
-
-        // Step 2: derive independent VEE count from the chip brand string.
-        let veeCount = independentVEECount()
-        EncoderSupport.log.info("Hardware HEVC available — chip VEE count: \(veeCount)")
-        return (true, veeCount)
-    }
-
-    /// Reads `machdep.cpu.brand_string` (available on both Intel and Apple Silicon)
-    /// and maps the chip tier to the number of physically independent Video Encode Engines.
+    /// Apple Silicon: base/Pro → 1, Max → 2, Ultra → 4 (two Max dies). Intel → 1.
     private static func independentVEECount() -> Int {
         var size = 0
         sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0)
@@ -128,27 +96,19 @@ final class BatchQueue: ObservableObject {
         let brand = String(cString: buffer)
         EncoderSupport.log.info("CPU brand: \(brand)")
 
-        // Only Apple Silicon chips exceed 1 VEE.
         guard brand.contains("Apple") else { return 1 }
-
         let lower = brand.lowercased()
-        if lower.contains("ultra") { return 4 }   // two Max dies fused
-        if lower.contains("max")   { return 2 }   // dual media engine
-        return 1                                   // base or Pro — single media engine
+        if lower.contains("ultra") { return 4 }
+        if lower.contains("max")   { return 2 }
+        return 1
     }
 
     // MARK: - Queue management
 
     func addItems(urls: [URL], targetSizeMB: Double, allowResolutionReduce: Bool) {
-        for url in urls {
-            let outURL = BatchQueue.autoOutputURL(for: url)
-            let item = QueueItem(
-                inputURL: url,
-                outputURL: outURL,
-                targetSizeMB: targetSizeMB,
-                allowResolutionReduce: allowResolutionReduce
-            )
-            items.append(item)
+        items += urls.map {
+            QueueItem(inputURL: $0, outputURL: BatchQueue.autoOutputURL(for: $0),
+                      targetSizeMB: targetSizeMB, allowResolutionReduce: allowResolutionReduce)
         }
     }
 
@@ -174,129 +134,113 @@ final class BatchQueue: ObservableObject {
 
     func startProcessing() {
         guard !isProcessing else { return }
+        runFinished = 0; runSucceeded = 0
         isProcessing = true
         scheduleNext()
     }
 
+    /// Asks the item's encoder to stop. The job stays alive — keeping output-directory
+    /// access — until the encoder publishes its final result, so a partial result can
+    /// still be saved. The completion watcher then marks the item done and releases it.
     func cancelItem(id: UUID) {
-        activeEncoders[id]?.cancel()
-        activeEncoders.removeValue(forKey: id)
-        activeTasks[id]?.cancel()
-        activeTasks.removeValue(forKey: id)
-        progressSinks.removeValue(forKey: id)
-        activeDirURLs[id]?.stopAccessingSecurityScopedResource()
-        activeDirURLs.removeValue(forKey: id)
+        guard let job = activeJobs[id] else { return }
+        items.first { $0.id == id }?.isCancelling = true
+        job.encoder.cancel()
     }
 
+    /// Stops the queue: no further items start, and the running one is cancelled.
+    /// Pending items stay pending so the queue can be restarted.
     func cancelAll() {
-        for (id, encoder) in activeEncoders {
-            encoder.cancel()
-            activeTasks[id]?.cancel()
-        }
-        for (_, dirURL) in activeDirURLs {
-            dirURL.stopAccessingSecurityScopedResource()
-        }
-        activeEncoders.removeAll()
-        activeTasks.removeAll()
-        progressSinks.removeAll()
-        activeDirURLs.removeAll()
-        // Mark any still-encoding items as pending so queue can be restarted
-        for item in items where item.status == .encoding {
-            item.status = .pending
-        }
         isProcessing = false
+        for id in Array(activeJobs.keys) { cancelItem(id: id) }
     }
 
+    /// Stops the watcher/progress forwarding and releases security-scoped access.
+    private func releaseJob(id: UUID) {
+        guard let job = activeJobs.removeValue(forKey: id) else { return }
+        job.watcher?.cancel()
+        job.outputDirURL?.stopAccessingSecurityScopedResource()
+        job.inputURL?.stopAccessingSecurityScopedResource()
+    }
+
+    /// Starts the next pending item if nothing is encoding. Every completion funnels
+    /// through here; the isProcessing guard stops a late completion from restarting
+    /// the queue after cancelAll().
     private func scheduleNext() {
-        // If cancelAll() has run, isProcessing is false and we must not start new encodes.
-        // The completion task in startEncoding calls scheduleNext() after receiving the
-        // encoder's .done state — but cancelAll() may have already cleared isProcessing
-        // before that async delivery fires.  This guard is the single choke-point.
-        guard isProcessing else { return }
-        let activeCount = items.filter { $0.status == .encoding }.count
-        let slotsAvailable = maxConcurrent - activeCount
-        guard slotsAvailable > 0 else { return }
-
-        let pending = items.filter { $0.status == .pending }
-        let toStart = pending.prefix(slotsAvailable)
-
-        for item in toStart {
-            startEncoding(item: item)
-        }
-
-        // If nothing is active and nothing is pending, we're done
-        if items.filter({ $0.status == .encoding }).isEmpty &&
-           items.filter({ $0.status == .pending }).isEmpty {
+        guard isProcessing, !items.contains(where: { $0.status == .encoding }) else { return }
+        if let next = items.first(where: { $0.status == .pending }) {
+            startEncoding(item: next)
+        } else {
             isProcessing = false
+            // Only reached when the queue drains naturally — cancelAll() clears
+            // isProcessing first, so a cancelled run never posts a summary.
+            // A single-file run already got its per-file notification.
+            if runFinished > 1 {
+                if runSucceeded == runFinished {
+                    EncodeNotifications.postQueueComplete(count: runFinished)
+                } else {
+                    EncodeNotifications.postQueueCompleteWithFailures(success: runSucceeded, total: runFinished)
+                }
+            }
+        }
+    }
+
+    private func notifyFinished(filename: String, result: EncodingResult) {
+        switch result {
+        case .success(_, let sizeMB, let duration, _):
+            EncodeNotifications.postComplete(sizeMB: sizeMB, duration: duration, filename: filename)
+        case .failure(let message):
+            EncodeNotifications.postFailed(filename: filename, message: message)
+        case .cancelledWithResult(_, let sizeMB):
+            EncodeNotifications.postCancelledWithResult(sizeMB: sizeMB, filename: filename)
+        case .cancelled:
+            break   // user-initiated with nothing saved — nothing to tell them
         }
     }
 
     private func startEncoding(item: QueueItem) {
         let encoder = VideoEncoder()
-        activeEncoders[item.id] = encoder
         item.status = .encoding
 
-        // Forward encoder progress to item
-        let sink = encoder.$progress.sink { [weak item] p in
-            item?.progress = p
+        // The output file doesn't exist yet, so access its parent directory instead.
+        var outputDirURL: URL? = nil
+        if let dirURL = item.outputDirectoryURL, dirURL.startAccessingSecurityScopedResource() {
+            outputDirURL = dirURL
+        } else {
+            EncoderSupport.log.warning("No output directory access for \(item.outputURL.deletingLastPathComponent().path) — write may fail")
         }
-        progressSinks[item.id] = sink
 
-        // Resolve security-scoped access for the output directory.
-        // The output URL itself has no bookmark (it's a new file that doesn't exist yet),
-        // so we access its parent directory instead — this covers creating files inside it.
-        var resolvedDirURL: URL? = nil
-        if let bookmarkData = item.outputDirectoryBookmark {
-            var stale = false
-            if let dirURL = try? URL(resolvingBookmarkData: bookmarkData,
-                                     options: .withSecurityScope,
-                                     relativeTo: nil,
-                                     bookmarkDataIsStale: &stale), !stale {
-                if dirURL.startAccessingSecurityScopedResource() {
-                    resolvedDirURL = dirURL
-                    activeDirURLs[item.id] = dirURL
-                    EncoderSupport.log.info("Output dir access granted: \(dirURL.path)")
-                }
+        let itemID   = item.id
+        let filename = item.filename
+        var job = ActiveJob(encoder: encoder,
+                            outputDirURL: outputDirURL,
+                            inputURL: item.inputURL.startAccessingSecurityScopedResource() ? item.inputURL : nil)
+        job.progressSink = encoder.$progress.sink { [weak self, weak item] in
+            item?.progress = $0
+            self?.updateDockProgress()
+        }
+        job.watcher = Task { [weak self, weak item] in
+            for await state in encoder.$state.values {
+                guard case .done(let result) = state else { continue }
+                item?.result = result
+                item?.status = .done
+                item?.isCancelling = false
+                self?.runFinished += 1
+                if case .success = result { self?.runSucceeded += 1 }
+                self?.notifyFinished(filename: filename, result: result)
+                self?.releaseJob(id: itemID)
+                self?.scheduleNext()
+                return
             }
         }
-        if resolvedDirURL == nil {
-            EncoderSupport.log.warning("No output directory bookmark for \(item.outputURL.deletingLastPathComponent().path) — write may fail")
-        }
+        activeJobs[itemID] = job
 
-        // Input file security-scoped access
-        let inAccessing = item.inputURL.startAccessingSecurityScopedResource()
-
-        let config = EncodingConfig(
+        encoder.encode(config: EncodingConfig(
             targetFileSizeMB:      item.targetSizeMB,
             inputURL:              item.inputURL,
             outputURL:             item.outputURL,
             allowResolutionReduce: item.allowResolutionReduce
-        )
-        encoder.encode(config: config, hwSlots: hwSlots)
-
-        // Watch for completion
-        let itemID = item.id
-        activeTasks[itemID] = Task { @MainActor [weak self, weak item] in
-            for await state in encoder.$state.values {
-                if case .done(let result) = state {
-                    item?.result = result
-                    item?.status = .done
-
-                    // Release resources
-                    if inAccessing { item?.inputURL.stopAccessingSecurityScopedResource() }
-                    self?.activeDirURLs[itemID]?.stopAccessingSecurityScopedResource()
-
-                    self?.activeEncoders.removeValue(forKey: itemID)
-                    self?.activeTasks.removeValue(forKey: itemID)
-                    self?.progressSinks.removeValue(forKey: itemID)
-                    self?.activeDirURLs.removeValue(forKey: itemID)
-
-                    // Schedule next item in queue
-                    self?.scheduleNext()
-                    break
-                }
-            }
-        }
+        ), hwSlots: hwSlots)
     }
 
     // MARK: - Auto output URL
@@ -317,6 +261,16 @@ final class BatchQueue: ObservableObject {
 
     // MARK: - Aggregate progress
 
+    /// Mirrors overall queue progress onto the Dock tile. Driven from the encoder's
+    /// progress stream (per-item progress doesn't change `items`, so views can't see it).
+    private func updateDockProgress() {
+        if isProcessing {
+            DockProgress.show(percent: overallProgress)
+        } else {
+            DockProgress.clear()
+        }
+    }
+
     var overallProgress: Double {
         let total = items.count
         guard total > 0 else { return 0 }
@@ -330,11 +284,5 @@ final class BatchQueue: ObservableObject {
         return sum / Double(total)
     }
 
-    var completedCount: Int { items.filter { $0.status == .done }.count }
-    var successCount: Int {
-        items.filter {
-            if case .done = $0.status, case .success = $0.result { return true }
-            return false
-        }.count
-    }
+    var completedCount: Int { items.count { $0.status == .done } }
 }

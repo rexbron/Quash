@@ -1,7 +1,6 @@
 import AppKit
 import SwiftUI
 import Combine
-import AVFoundation
 import UniformTypeIdentifiers
 
 // MARK: - Content View
@@ -37,30 +36,6 @@ struct ContentView: View {
             }
         }
         .frame(width: 640)
-        .onReceive(queue.$items) { _ in
-            let pct = queue.overallProgress
-            if queue.isProcessing {
-                DockProgress.show(percent: pct)
-            } else {
-                DockProgress.clear()
-            }
-        }
-        .onReceive(queue.$isProcessing) { processing in
-            if !processing { DockProgress.clear() }
-        }
-        .onChange(of: queue.completedCount) { old, new in
-            // Post summary notification when queue finishes
-            guard !queue.isProcessing,
-                  new > old,
-                  new == queue.items.count else { return }
-            let total   = queue.items.count
-            let success = queue.successCount
-            if success == total {
-                EncodeNotifications.postQueueComplete(count: total)
-            } else {
-                EncodeNotifications.postQueueCompleteWithFailures(success: success, total: total)
-            }
-        }
         .onReceive(appState.$pendingURLs) { urls in
             guard !urls.isEmpty else { return }
             addURLs(urls)
@@ -170,19 +145,10 @@ struct ContentView: View {
             }
             .padding(.vertical, 32).padding(.horizontal, 24)
         }
-        .onDrop(of: [.fileURL], isTargeted: $isDraggingOver) { providers in
-            var urls: [URL] = []
-            let group = DispatchGroup()
-            for provider in providers {
-                group.enter()
-                _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    if let url { urls.append(url) }
-                    group.leave()
-                }
-            }
-            group.notify(queue: .main) { if !urls.isEmpty { addURLs(urls) } }
-            return !providers.isEmpty
-        }
+        .dropDestination(for: URL.self) { urls, _ in
+            addURLs(urls)
+            return !urls.isEmpty
+        } isTargeted: { isDraggingOver = $0 }
         .animation(.easeInOut(duration: 0.2), value: isDraggingOver)
     }
 
@@ -298,12 +264,12 @@ struct ContentView: View {
                     Button("Cancel All") { queue.cancelAll() }
                         .buttonStyle(GhostButtonStyle(destructive: true))
                 } else {
-                    let pendingCount = queue.items.filter { $0.status == .pending }.count
+                    let pendingCount = queue.items.count { $0.status == .pending }
                     Button {
                         queue.updatePendingSettings(targetSizeMB: targetSizeMB,
                                                     allowResolutionReduce: allowResolutionReduce)
-                        let pending = queue.items.filter { $0.status == .pending }
-                        guard acquireOutputDirectoryAccess(for: pending) else { return }
+                        guard acquireOutputDirectoryAccess(
+                            for: queue.items.filter { $0.status == .pending }) else { return }
                         queue.startProcessing()
                     } label: {
                         HStack(spacing: 8) {
@@ -358,7 +324,6 @@ struct ContentView: View {
     /// only appears once per unique directory across app launches.
     ///
     /// Returns false if the user cancels any panel (caller should not start encoding).
-    @discardableResult
     func acquireOutputDirectoryAccess(for pendingItems: [QueueItem]) -> Bool {
         guard !pendingItems.isEmpty else { return true }
 
@@ -376,11 +341,11 @@ struct ContentView: View {
             // Try the cached bookmark first
             if let data = stored[dirPath] {
                 var stale = false
-                if (try? URL(resolvingBookmarkData: data,
-                             options: .withSecurityScope,
-                             relativeTo: nil,
-                             bookmarkDataIsStale: &stale)) != nil, !stale {
-                    for item in itemsInDir { item.outputDirectoryBookmark = data }
+                if let dirURL = try? URL(resolvingBookmarkData: data,
+                                         options: .withSecurityScope,
+                                         relativeTo: nil,
+                                         bookmarkDataIsStale: &stale), !stale {
+                    for item in itemsInDir { item.outputDirectoryURL = dirURL }
                     continue
                 }
                 // Stale — drop and re-request
@@ -414,7 +379,7 @@ struct ContentView: View {
             }
 
             stored[grantedURL.standardized.path] = bookmarkData
-            for item in itemsInDir { item.outputDirectoryBookmark = bookmarkData }
+            for item in itemsInDir { item.outputDirectoryURL = grantedURL }
         }
 
         UserDefaults.standard.set(stored, forKey: "outputDirBookmarks")
@@ -522,7 +487,11 @@ struct QueueItemRow: View {
 
         case .encoding:
             VStack(alignment: .trailing, spacing: 2) {
-                if item.progress.isCopying {
+                if item.isCancelling {
+                    Text("Cancelling…")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.orange)
+                } else if item.progress.isCopying {
                     Text("Saving…")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(.cyan)
@@ -542,25 +511,9 @@ struct QueueItemRow: View {
             if let result = item.result {
                 switch result {
                 case .success(let url, let sizeMB, _, _):
-                    HStack(spacing: 8) {
-                        Text(String(format: "%.1f MB", sizeMB))
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundColor(.green.opacity(0.9))
-                        Button("Show") {
-                            NSWorkspace.shared.selectFile(url.path, inFileViewerRootedAtPath: "")
-                        }
-                        .buttonStyle(GhostButtonStyle())
-                    }
+                    savedFile(url, sizeMB: sizeMB, color: .green)
                 case .cancelledWithResult(let url, let sizeMB):
-                    HStack(spacing: 8) {
-                        Text(String(format: "%.1f MB", sizeMB))
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundColor(.orange.opacity(0.9))
-                        Button("Show") {
-                            NSWorkspace.shared.selectFile(url.path, inFileViewerRootedAtPath: "")
-                        }
-                        .buttonStyle(GhostButtonStyle())
-                    }
+                    savedFile(url, sizeMB: sizeMB, color: .orange)
                 case .failure(let msg):
                     Text(msg)
                         .font(.system(size: 10))
@@ -573,6 +526,18 @@ struct QueueItemRow: View {
                         .foregroundColor(.white.opacity(0.3))
                 }
             }
+        }
+    }
+
+    private func savedFile(_ url: URL, sizeMB: Double, color: Color) -> some View {
+        HStack(spacing: 8) {
+            Text(String(format: "%.1f MB", sizeMB))
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundColor(color.opacity(0.9))
+            Button("Show") {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+            .buttonStyle(GhostButtonStyle())
         }
     }
 
@@ -616,18 +581,6 @@ struct QueueItemRow: View {
 }
 
 // MARK: - Sub-components
-
-struct StatBadge: View {
-    let label: String
-    let value: String
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(label).font(.system(size: 10)).foregroundColor(.white.opacity(0.35))
-            Text(value).font(.system(size: 13, weight: .semibold, design: .monospaced))
-                .foregroundColor(.white.opacity(0.9))
-        }
-    }
-}
 
 struct GhostButtonStyle: ButtonStyle {
     var destructive: Bool = false

@@ -90,6 +90,8 @@ enum DockProgress {
     private static var indicator: NSProgressIndicator?
 
     static func show(percent: Double) {
+        // Progress arrives several times a second; skip redraws the eye can't see.
+        if let indicator, abs(indicator.doubleValue - percent) < 0.005 { return }
         let tile = NSApp.dockTile
         if indicator == nil {
             let pi = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: tile.size.width, height: 16))
@@ -126,64 +128,45 @@ enum EncodeNotifications {
     private static let categoryID = "ENCODE_COMPLETE"
 
     static func postComplete(sizeMB: Double, duration: Double, filename: String) {
-        let content         = UNMutableNotificationContent()
-        content.title       = "Encode Complete"
-        content.body        = String(format: "%@ quashed to %.1f MB in %@",
-                                     filename, sizeMB, formatDuration(duration))
-        content.sound       = .default
-        content.categoryIdentifier = categoryID
-        post(content, id: "encode-done")
+        post(title: "Encode Complete",
+             body: String(format: "%@ quashed to %.1f MB in %@",
+                          filename, sizeMB, EncodingProgress.formatClock(duration)),
+             id: "encode-done-\(UUID())")
     }
 
     static func postFailed(filename: String, message: String) {
-        let content         = UNMutableNotificationContent()
-        content.title       = "Encode Failed"
-        content.body        = "\(filename): \(message)"
-        content.sound       = .defaultCritical
-        content.categoryIdentifier = categoryID
-        post(content, id: "encode-failed")
+        post(title: "Encode Failed", body: "\(filename): \(message)",
+             sound: .defaultCritical, id: "encode-failed-\(UUID())")
     }
 
     static func postCancelledWithResult(sizeMB: Double, filename: String) {
-        let content         = UNMutableNotificationContent()
-        content.title       = "Encode Cancelled — Best Result Saved"
-        content.body        = String(format: "%@ — %.1f MB saved", filename, sizeMB)
-        content.sound       = .default
-        content.categoryIdentifier = categoryID
-        post(content, id: "encode-cancelled")
+        post(title: "Encode Cancelled — Best Result Saved",
+             body: String(format: "%@ — %.1f MB saved", filename, sizeMB),
+             id: "encode-cancelled-\(UUID())")
     }
 
     static func postQueueComplete(count: Int) {
-        let content         = UNMutableNotificationContent()
-        content.title       = "Queue Complete"
-        content.body        = count == 1 ? "1 file quashed." : "\(count) files quashed."
-        content.sound       = .default
-        content.categoryIdentifier = categoryID
-        post(content, id: "queue-done")
+        post(title: "Queue Complete",
+             body: count == 1 ? "1 file quashed." : "\(count) files quashed.",
+             id: "queue-done")
     }
 
     static func postQueueCompleteWithFailures(success: Int, total: Int) {
-        let content         = UNMutableNotificationContent()
-        content.title       = "Queue Complete"
-        content.body        = "\(success) of \(total) files quashed successfully."
-        content.sound       = .defaultCritical
-        content.categoryIdentifier = categoryID
-        post(content, id: "queue-done")
+        post(title: "Queue Complete", body: "\(success) of \(total) files quashed successfully.",
+             sound: .defaultCritical, id: "queue-done")
     }
 
-    // MARK: Helpers
-
-    private static func post(_ content: UNNotificationContent, id: String) {
+    private static func post(title: String, body: String,
+                             sound: UNNotificationSound = .default, id: String) {
+        let content                = UNMutableNotificationContent()
+        content.title              = title
+        content.body               = body
+        content.sound              = sound
+        content.categoryIdentifier = categoryID
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request) { error in
             if let error { EncoderSupport.log.error("Notification post failed: \(error.localizedDescription)") }
         }
-    }
-
-    private static func formatDuration(_ s: Double) -> String {
-        let t = Int(s); let h = t / 3600, m = (t % 3600) / 60, sec = t % 60
-        return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec)
-                     : String(format: "%d:%02d", m, sec)
     }
 }
 

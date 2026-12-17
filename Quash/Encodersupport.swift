@@ -1,5 +1,6 @@
 import Foundation
 import os
+import VideoToolbox
 
 // MARK: - Quash logger wrapper
 //
@@ -45,69 +46,70 @@ enum EncoderSupport {
         category:  "VideoEncoder"
     )
 
-    // MARK: File copy helpers
+    // MARK: Hardware
 
-    /// Copy file from src to dst with optional progress reporting.
-    /// Tries APFS clonefile first (instant CoW). Falls back to chunked I/O for
-    /// network destinations, calling progress(0.0…1.0) as each chunk is written.
+    /// True when a hardware HEVC encoder session can be created. Probed once.
+    nonisolated static let hardwareHEVCAvailable: Bool = {
+        var session: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: nil, width: 1920, height: 1080,
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: [
+                kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true
+            ] as CFDictionary,
+            imageBufferAttributes: nil, compressedDataAllocator: nil,
+            outputCallback: nil, refcon: nil, compressionSessionOut: &session)
+        if let session { VTCompressionSessionInvalidate(session) }
+        log.info("Hardware HEVC: \(status == noErr) (status \(status))")
+        return status == noErr
+    }()
+
+    // MARK: Files
+
+    nonisolated static func fileSize(_ url: URL) -> Int64? {
+        (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+    }
+
+    /// Copies `src` to `dst`, replacing any existing file.
+    ///
+    /// Tries an APFS copy-on-write clone first (instant, no extra disk space).
+    /// Falls back to a chunked copy (e.g. cross-volume or network destinations),
+    /// calling `progress(0…1)` as each chunk lands.
     nonisolated static func copyFile(from src: URL, to dst: URL,
-                                      progress: ((Double) -> Void)? = nil) throws {
+                                     progress: ((Double) -> Void)? = nil) throws {
         try? FileManager.default.removeItem(at: dst)
 
-        // Try fast APFS copy-on-write clone
-        let cloned = dst.withUnsafeFileSystemRepresentation { dstPath -> Bool in
-            src.withUnsafeFileSystemRepresentation { srcPath -> Bool in
-                guard let s = srcPath, let d = dstPath else { return false }
-                return Darwin.clonefile(s, d, 0) == 0
+        let cloned = src.withUnsafeFileSystemRepresentation { srcPath in
+            dst.withUnsafeFileSystemRepresentation { dstPath in
+                guard let srcPath, let dstPath else { return false }
+                return clonefile(srcPath, dstPath, 0) == 0
             }
         }
         if cloned {
             progress?(1.0)
-            log.info("copyFile: clonefile succeeded for \(src.lastPathComponent)")
             return
         }
 
-        // Chunked copy — works on network destinations and reports progress
-        log.info("copyFile: clonefile unavailable — chunked copy for \(src.lastPathComponent)")
-        let totalBytes = (try? FileManager.default.attributesOfItem(atPath: src.path))?[.size] as? Int64 ?? 0
-        FileManager.default.createFile(atPath: dst.path, contents: nil)
-        let input  = try FileHandle(forReadingFrom: src)
-        let output = try FileHandle(forWritingTo: dst)
-        defer { try? input.close(); try? output.close() }
-
-        let chunkSize = 4 * 1024 * 1024  // 4 MB chunks
-        var copied: Int64 = 0
-        while true {
-            let data = input.readData(ofLength: chunkSize)
-            if data.isEmpty { break }
-            output.write(data)
-            copied += Int64(data.count)
-            if totalBytes > 0 { progress?(Double(copied) / Double(totalBytes)) }
+        log.info("clonefile unavailable — chunked copy for \(src.lastPathComponent)")
+        let totalBytes = fileSize(src) ?? 0
+        guard FileManager.default.createFile(atPath: dst.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSURLErrorKey: dst])
         }
-        progress?(1.0)
-    }
-
-    /// Copy-on-write clone via clonefile(2). Falls back to regular copy on non-APFS.
-    @discardableResult
-    nonisolated static func cloneFile(from src: URL, to dst: URL) -> Bool {
-        guard FileManager.default.fileExists(atPath: src.path) else {
-            log.error("cloneFile: source does not exist: \(src.lastPathComponent)")
-            return false
-        }
-        let cloned = dst.withUnsafeFileSystemRepresentation { dstPath -> Bool in
-            src.withUnsafeFileSystemRepresentation { srcPath -> Bool in
-                guard let srcPath, let dstPath else { return false }
-                return Darwin.clonefile(srcPath, dstPath, 0) == 0
-            }
-        }
-        if cloned { return true }
-        log.info("clonefile unavailable — using regular copy for \(src.lastPathComponent)")
         do {
-            try FileManager.default.copyItem(at: src, to: dst)
-            return true
+            let input  = try FileHandle(forReadingFrom: src)
+            let output = try FileHandle(forWritingTo: dst)
+            defer { try? input.close(); try? output.close() }
+
+            var copied: Int64 = 0
+            while let chunk = try input.read(upToCount: 4 * 1024 * 1024), !chunk.isEmpty {
+                try output.write(contentsOf: chunk)
+                copied += Int64(chunk.count)
+                if totalBytes > 0 { progress?(Double(copied) / Double(totalBytes)) }
+            }
+            progress?(1.0)
         } catch {
-            log.error("cloneFile copy fallback failed: \(error.localizedDescription)")
-            return false
+            try? FileManager.default.removeItem(at: dst)   // don't leave a partial file behind
+            throw error
         }
     }
 }
@@ -120,32 +122,6 @@ final class CancelFlag: Sendable {
     nonisolated var cancelled: Bool {
         get { _lock.withLock { $0 } }
         set { _lock.withLock { $0 = newValue } }
-    }
-
-    nonisolated init() {}
-}
-
-// MARK: - Abort Info
-
-final class AbortInfo: Sendable {
-    private struct State {
-        var abortedEarly    = false
-        var framesAtAbort   = 0
-        var rawBytesAtAbort: Int64 = 0
-    }
-
-    private let _lock = OSAllocatedUnfairLock(initialState: State())
-
-    nonisolated func read() -> (abortedEarly: Bool, framesAtAbort: Int, rawBytesAtAbort: Int64) {
-        _lock.withLock { ($0.abortedEarly, $0.framesAtAbort, $0.rawBytesAtAbort) }
-    }
-
-    nonisolated func setAborted(frames: Int, rawBytes: Int64) {
-        _lock.withLock {
-            $0.abortedEarly    = true
-            $0.framesAtAbort   = frames
-            $0.rawBytesAtAbort = rawBytes
-        }
     }
 
     nonisolated init() {}

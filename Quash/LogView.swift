@@ -10,7 +10,7 @@ struct LogView: View {
     @State private var autoScroll = true
     @State private var copyFlash  = false
 
-    private static let clipboardTimeFormatter: DateFormatter = {
+    fileprivate static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss.SSS"
         return f
@@ -79,7 +79,7 @@ struct LogView: View {
             // Copy to clipboard
             Button {
                 let text = filtered.map { entry in
-                    let ts = Self.clipboardTimeFormatter.string(from: entry.date)
+                    let ts = Self.timeFormatter.string(from: entry.date)
                     return "\(ts) [\(entry.level.rawValue)] \(entry.message)"
                 }.joined(separator: "\n")
                 NSPasteboard.general.clearContents()
@@ -163,16 +163,10 @@ struct LogView: View {
 private struct LogRowView: View {
     let entry: LogEntry
 
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss.SSS"
-        return f
-    }()
-
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
             // Timestamp
-            Text(Self.timeFormatter.string(from: entry.date))
+            Text(LogView.timeFormatter.string(from: entry.date))
                 .foregroundColor(.secondary)
                 .frame(width: 88, alignment: .leading)
 

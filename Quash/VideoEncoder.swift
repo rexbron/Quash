@@ -7,7 +7,7 @@ import os.log
 
 // MARK: - Encoding Configuration
 
-struct EncodingConfig: Sendable {
+nonisolated struct EncodingConfig: Sendable {
     var targetFileSizeMB:      Double
     var inputURL:              URL
     var outputURL:             URL
@@ -16,7 +16,7 @@ struct EncodingConfig: Sendable {
 
 // MARK: - Encoding Progress
 
-struct EncodingProgress: Sendable {
+nonisolated struct EncodingProgress: Sendable {
     var framesEncoded: Int     = 0
     var totalFrames:   Int     = 0
     var elapsedSeconds: Double = 0
@@ -33,31 +33,16 @@ struct EncodingProgress: Sendable {
     var isCopying:       Bool   = false
     var copyProgress:    Double = 0
 
-    nonisolated init(framesEncoded: Int = 0, totalFrames: Int = 0,
-                     elapsedSeconds: Double = 0, estimatedSecondsRemaining: Double? = nil,
-                     isHardwareAccelerated: Bool = false, passNumber: Int = 1,
-                     totalPasses: Int = 1, resolutionScale: Double = 1.0, currentFPS: Double = 0,
-                     currentQ: Double = 0, audioBitrate: Int = 0,
-                     encodeWidth: Int = 0, encodeHeight: Int = 0,
-                     isCopying: Bool = false, copyProgress: Double = 0) {
-        self.framesEncoded = framesEncoded; self.totalFrames = totalFrames
-        self.elapsedSeconds = elapsedSeconds; self.estimatedSecondsRemaining = estimatedSecondsRemaining
-        self.isHardwareAccelerated = isHardwareAccelerated; self.passNumber = passNumber
-        self.totalPasses = totalPasses; self.resolutionScale = resolutionScale; self.currentFPS = currentFPS
-        self.currentQ = currentQ; self.audioBitrate = audioBitrate
-        self.encodeWidth = encodeWidth; self.encodeHeight = encodeHeight
-        self.isCopying = isCopying; self.copyProgress = copyProgress
-    }
-
     var percentComplete: Double {
         guard totalFrames > 0 else { return 0 }
         return min(1, Double(framesEncoded) / Double(totalFrames))
     }
-    var formattedElapsed:   String { fmt(elapsedSeconds) }
-    var formattedRemaining: String { estimatedSecondsRemaining.map { fmt($0) } ?? "—" }
+    var formattedElapsed:   String { Self.formatClock(elapsedSeconds) }
+    var formattedRemaining: String { estimatedSecondsRemaining.map(Self.formatClock) ?? "—" }
 
-    private func fmt(_ s: Double) -> String {
-        let t = Int(max(0, s)); let h = t/3600, m = (t%3600)/60, sec = t%60
+    /// "m:ss" or "h:mm:ss".
+    static func formatClock(_ seconds: Double) -> String {
+        let t = Int(max(0, seconds)); let h = t/3600, m = (t%3600)/60, sec = t%60
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec)
                      : String(format: "%d:%02d", m, sec)
     }
@@ -65,24 +50,24 @@ struct EncodingProgress: Sendable {
 
 // MARK: - Encoding Result
 
-enum EncodingResult: Sendable {
+nonisolated enum EncodingResult: Sendable {
     case success(outputURL: URL, finalSizeMB: Double, duration: Double, resolutionScale: Double)
     case failure(String)
     case cancelled
     case cancelledWithResult(outputURL: URL, sizeMB: Double)
 }
 
-// MARK: - Pipeline Params
+// MARK: - Pipeline types
 
-struct PipelineParams: Sendable {
-    let config:          EncodingConfig
+nonisolated struct PipelineParams: Sendable {
+    let inputURL:        URL
     let outputURL:       URL      // local temp path for this pass's output
     let qualityQ:        Double   // VBR quality 0.0–1.0
     let audioBps:        Double   // AAC bitrate for this pass (always > 0 if source has audio)
-    let naturalSize:     CGSize
+    let width:           Int      // even encode dimensions
+    let height:          Int
     let resolutionScale: Double   // 1.0 = full, 0.5 = half linear dims
     let fpsInt:          Int
-    let keyInterval:     Int      // opinionated: 60 frames
     let totalFrames:     Int
     let hwAvail:         Bool
     let cancelFlag:      CancelFlag
@@ -90,8 +75,21 @@ struct PipelineParams: Sendable {
     let passNumber:      Int
     let totalPasses:     Int
     let hardCap:         Double   // effective byte budget — abort early if projection exceeds this
-    let abortInfo:       AbortInfo // written by pipeline if it aborted early
-    let durationSeconds:  Double
+}
+
+nonisolated enum PipelineOutcome: Sendable {
+    case completed
+    case cancelled
+    /// Pass was stopped early because it was clearly going to overshoot.
+    case abortedEarly(frames: Int, bytes: Int64)
+}
+
+nonisolated struct AssetInfo: Sendable {
+    let duration:    Double
+    let naturalSize: CGSize   // display orientation
+    let frameRate:   Double
+    let bitrate:     Double
+    let hasAudio:    Bool
 }
 
 // MARK: - Encoder
@@ -101,53 +99,39 @@ final class VideoEncoder: ObservableObject {
 
     @Published var progress  = EncodingProgress()
     @Published var state: EncoderState = .idle
-    @Published var hardwareAvailable = false
 
     enum EncoderState { case idle, probing, encoding, done(EncodingResult) }
 
-    private var startDate: Date?
     private let cancelFlag = CancelFlag()
 
-    // Opinionated constants — nonisolated so _encodeBody can access without actor hop
+    // Opinionated constants — nonisolated so encodeBody can access without actor hop
     nonisolated static let keyInterval  = 60
     nonisolated static let aacFloorBps  = 64_000.0
     nonisolated static let aacMaxBps    = 160_000.0
 
-    init() { checkHardwareSupport() }
-
-    // MARK: - Hardware probe
-
-    private func checkHardwareSupport() {
-        var session: VTCompressionSession?
-        let ok = VTCompressionSessionCreate(
-            allocator: nil, width: 1920, height: 1080,
-            codecType: kCMVideoCodecType_HEVC,
-            encoderSpecification: [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary,
-            imageBufferAttributes: nil, compressedDataAllocator: nil,
-            outputCallback: nil, refcon: nil, compressionSessionOut: &session)
-        hardwareAvailable = (ok == noErr)
-        if let s = session { VTCompressionSessionInvalidate(s) }
-        EncoderSupport.log.info("Hardware HEVC: \(self.hardwareAvailable)")
-    }
-
     // MARK: - Probe
 
-    func probeAsset(_ url: URL) async throws
-        -> (duration: Double, naturalSize: CGSize, frameRate: Double, estimatedBitrate: Double)
-    {
+    private nonisolated static func probeAsset(_ url: URL) async throws -> AssetInfo {
         EncoderSupport.log.info("Probing: \(url.lastPathComponent)")
         let asset    = AVURLAsset(url: url)
-        let duration = try await asset.load(.duration)
-        let tracks   = try await asset.loadTracks(withMediaType: .video)
-        guard let track = tracks.first else { throw EncoderError.noVideoTrack }
-        let size      = try await track.load(.naturalSize)
-        let transform = try await track.load(.preferredTransform)
-        let fps       = try await track.load(.nominalFrameRate)
-        let bps       = try await track.load(.estimatedDataRate)
+        let duration = try await asset.load(.duration).seconds
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw EncoderError.noVideoTrack
+        }
+        let hasAudio = try await !asset.loadTracks(withMediaType: .audio).isEmpty
+        let (size, transform, fps, bps) = try await track.load(
+            .naturalSize, .preferredTransform, .nominalFrameRate, .estimatedDataRate)
+        // 90°/270° rotation swaps width and height.
         let displaySize: CGSize = abs(transform.a) < 0.001 && abs(transform.d) < 0.001
             ? CGSize(width: size.height, height: size.width) : size
-        EncoderSupport.log.info("Probe — \(String(format:"%.2f",duration.seconds))s \(Int(displaySize.width))×\(Int(displaySize.height)) \(String(format:"%.2f",Double(fps)))fps \(Int(bps/1000))kbps")
-        return (duration.seconds, displaySize, Double(fps), Double(bps))
+        EncoderSupport.log.info("Probe — \(String(format:"%.2f",duration))s \(Int(displaySize.width))×\(Int(displaySize.height)) \(String(format:"%.2f",Double(fps)))fps \(Int(bps/1000))kbps audio=\(hasAudio)")
+        return AssetInfo(duration: duration, naturalSize: displaySize,
+                         frameRate: Double(fps), bitrate: Double(bps), hasAudio: hasAudio)
+    }
+
+    /// Scaled encode dimensions, rounded down to even numbers (HEVC 4:2:0 requirement).
+    nonisolated static func encodeDimensions(_ size: CGSize, scale: Double) -> (width: Int, height: Int) {
+        (max(2, Int(size.width * scale)) & ~1, max(2, Int(size.height * scale)) & ~1)
     }
 
     // MARK: - Container overhead estimate
@@ -201,43 +185,43 @@ final class VideoEncoder: ObservableObject {
     // MARK: - Encode
 
     /// hwSlots: how many parallel encode passes to run per round (= hardware encoder slot count).
-    /// Pass 1 for software-only machines; Regula Falsi single-probe is used in that case.
+    /// 1 on software-only / single-engine machines; Regula Falsi single-probe is used in that case.
     func encode(config: EncodingConfig, hwSlots: Int = 1) {
         cancelFlag.cancelled = false
         state = .probing
         let flag  = cancelFlag
-        let hw    = hardwareAvailable
-        let encodeID = UUID()
         let slots = max(1, hwSlots)
         Task.detached(priority: .utility) { [weak self] in
-            await self?._encodeBody(config: config, cancelFlag: flag, hwAvailable: hw,
-                                    encodeID: encodeID, hwSlots: slots)
+            await self?.encodeBody(config: config, cancelFlag: flag, hwSlots: slots)
         }
     }
 
     // All encoding work runs here — nonisolated so it never holds the main thread.
     // @Published writes use Task { @MainActor [weak self] in ... } fire-and-forget.
-    nonisolated func _encodeBody(config: EncodingConfig, cancelFlag: CancelFlag,
-                                  hwAvailable: Bool, encodeID: UUID = UUID(),
-                                  hwSlots: Int = 1) async {
+    private nonisolated func encodeBody(config: EncodingConfig, cancelFlag: CancelFlag,
+                                        hwSlots: Int) async {
         EncoderSupport.log.info("━━━ Quash encode — target: \(String(format:"%.1f",config.targetFileSizeMB)) MB resReduce: \(config.allowResolutionReduce) slots: \(hwSlots)")
 
-        func publishState(_ s: VideoEncoder.EncoderState) {
+        @Sendable func publishState(_ s: VideoEncoder.EncoderState) {
             Task { @MainActor [weak self] in self?.state = s }
         }
-        func publishProgress(_ p: EncodingProgress) {
+        @Sendable func publishProgress(_ p: EncodingProgress) {
             Task { @MainActor [weak self] in self?.progress = p }
         }
 
+        let fm          = FileManager.default
+        let hwAvailable = EncoderSupport.hardwareHEVCAvailable
+        let encodeID    = UUID()
+        func workURL(slot: Int) -> URL {
+            fm.temporaryDirectory.appendingPathComponent("quash_work_\(encodeID.uuidString)_\(slot).mp4")
+        }
+
         do {
-            let (duration, naturalSize, fps, sourceBps) = try await probeAsset(config.inputURL)
+            let asset = try await VideoEncoder.probeAsset(config.inputURL)
+            let duration = asset.duration, naturalSize = asset.naturalSize, hasAudio = asset.hasAudio
             guard duration > 0 else { throw EncoderError.zeroDuration }
 
-            let assetForAudio = AVURLAsset(url: config.inputURL)
-            let hasAudio      = try await !assetForAudio.loadTracks(withMediaType: .audio).isEmpty
-            EncoderSupport.log.info("Has audio: \(hasAudio)")
-
-            let safeFPS     = fps > 0 ? fps : 30.0
+            let safeFPS     = asset.frameRate > 0 ? asset.frameRate : 30.0
             let fpsInt      = Int(safeFPS)
             let totalFrames = max(1, Int(duration * safeFPS))
 
@@ -264,10 +248,9 @@ final class VideoEncoder: ObservableObject {
             let fixedAudioBps = VideoEncoder.audioBps(
                 effectiveBytes: effectiveBytes, durationSeconds: duration, hasAudio: hasAudio)
 
-            let audioBytes       = fixedAudioBps / 8.0 * duration
-            let videoBudgetBytes = max(0, effectiveBytes - audioBytes)
-            let targetVideoBps   = duration > 0 ? videoBudgetBytes * 8.0 / duration : 0
-            let compressionRatio = sourceBps > 0 ? targetVideoBps / sourceBps : 0.5
+            let videoBudgetBytes = max(0, effectiveBytes - fixedAudioBps / 8.0 * duration)
+            let targetVideoBps   = videoBudgetBytes * 8.0 / duration
+            let compressionRatio = asset.bitrate > 0 ? targetVideoBps / asset.bitrate : 0.5
             let initialQ         = min(0.85, max(0.30, 0.30 + pow(compressionRatio, 0.6) * 0.55))
 
             EncoderSupport.log.info("Audio: \(Int(fixedAudioBps/1000)) kbps | Initial q: \(String(format:"%.3f",initialQ))")
@@ -283,8 +266,8 @@ final class VideoEncoder: ObservableObject {
             //   new loQ = highest-q undershoot  (tightest lo side)
             //   new hiQ = lowest-q  overshoot   (tightest hi side)
             //
-            // With hwSlots == 1 (software-only), classic Regula Falsi interpolation
-            // picks the single probe point, preserving the original behaviour.
+            // With hwSlots == 1, classic Regula Falsi interpolation picks the
+            // single probe point.
             //
             // Illinois modification: when all results in a round land on one side
             // (stagnation), halve the opposite side's size estimate.
@@ -292,61 +275,58 @@ final class VideoEncoder: ObservableObject {
             // Phase progression: resScale 1.0 → 0.5 → 0.25 → 0.125.
             // Each phase resets the bracket; maxRoundsPerPhase rounds per phase.
 
-            var currentQ          = initialQ
-            var currentResScale   = 1.0
             let maxRoundsPerPhase = 6
             let maxPhases         = 4
+            let maxTotalPasses    = 16
+            let totalPassesShown  = maxRoundsPerPhase * maxPhases * hwSlots
             let hardCap           = effectiveBytes
             let softFloor         = effectiveBytes * 0.90   // accept if within 10% of target
-            var finalMB: Double   = 0
-            var finalResScale     = 1.0
+
+            var currentQ          = initialQ
+            var currentResScale   = 1.0
             var totalPassCount    = 0
             var roundInPhase      = 0
             var phaseNumber       = 1
 
-            let sourceSizeEstimate = max(hardCap * 3.0, sourceBps * duration / 8.0)
+            // Result closest to hardCap in the most recent round (0 = no rounds yet).
+            var closestBytes:          Double = 0
+            var prevRoundClosestBytes: Double = 0
 
-            var bracketLoQ:    Double? = 0.10;  var bracketLoSize: Double = 1.0
-            var bracketHiQ:    Double? = 1.0;   var bracketHiSize: Double = sourceSizeEstimate
-            var loStuckCount   = 0;             var hiStuckCount   = 0
+            let sourceSizeEstimate = max(hardCap * 3.0, asset.bitrate * duration / 8.0)
 
-            var bestUndershootURL:   URL?   = nil
-            var bestUndershootMB:    Double = 0
-            var bestUndershootScale: Double = 1.0
-            var prevRoundBestBytes: Double  = 0
+            var bracketLoQ = 0.10;  var bracketLoSize = 1.0
+            var bracketHiQ = 1.0;   var bracketHiSize = sourceSizeEstimate
+            var loStuckCount = 0;   var hiStuckCount  = 0
 
-            // Degenerate-case detection: source video is already smaller than the target.
             // bracketHiVirtual stays true until a real overshoot measurement replaces the
-            // pre-seeded virtual hi=(1.0, sourceSizeEstimate).  If the hi bracket was never
-            // replaced by a real measurement AND the last full round was all undershoots AND
-            // the lo bracket has converged near q=1.0, the source can't fill the target.
+            // pre-seeded virtual hi=(1.0, sourceSizeEstimate). It gates Illinois on the hi
+            // side, log-space interpolation, resolution drops, and the source-smaller exit.
             var bracketHiVirtual       = true
             var lastRoundAllUndershoot = false
 
-            // Sendable result type for withThrowingTaskGroup
+            var bestUndershootURL:   URL?   = nil
+            var bestUndershootBytes: Double = 0
+            var bestUndershootScale: Double = 1.0
+
             struct PassResult: Sendable {
                 let q:       Double
                 let bytes:   Double
                 let workURL: URL
-                let slotIdx: Int
             }
 
             outerLoop: while !cancelFlag.cancelled {
 
                 // ── Pre-round gate ─────────────────────────────────────────────
-                let lastWasOvershoot = finalMB * 1_000_000 > hardCap
+                let lastWasOvershoot = closestBytes > hardCap
 
                 var droppedResolution = false
                 while config.allowResolutionReduce && phaseNumber < maxPhases {
                     let phaseExhausted = roundInPhase >= maxRoundsPerPhase && lastWasOvershoot
                     let resFloor = max(0.10, 0.30 * currentResScale)
                     let atFloor  = currentQ <= resFloor && lastWasOvershoot
-                    // Only drop resolution when bracketHiVirtual is true (no real overshoot
-                    // has been measured yet) OR when we're at the quality floor.
-                    // When bracketHiVirtual is false we have confirmed that the target size IS
-                    // achievable at this resolution — the answer lies in [loQ, hiQ].
-                    // Dropping resolution would throw away a valid bracket and produce a
-                    // lower-quality encode unnecessarily.
+                    // Only drop resolution at the quality floor, or when the phase is exhausted
+                    // and no real overshoot has been measured. A real hi measurement proves the
+                    // target IS reachable here — dropping would discard a valid bracket.
                     guard atFloor || (phaseExhausted && bracketHiVirtual) else { break }
 
                     let qBefore = currentQ
@@ -357,51 +337,42 @@ final class VideoEncoder: ObservableObject {
                     let scaledEst = sourceSizeEstimate * currentResScale * currentResScale
                     bracketHiQ = 1.0; bracketHiSize = max(hardCap * 3.0, scaledEst)
                     loStuckCount = 0; hiStuckCount = 0
-                    prevRoundBestBytes = 0
+                    prevRoundClosestBytes = 0
                     bracketHiVirtual = true       // new phase → hi bracket is virtual again
                     lastRoundAllUndershoot = false
 
-                    let refBytes      = finalMB > 0 ? finalMB * 1_000_000 : effectiveBytes * 3
+                    let refBytes      = closestBytes > 0 ? closestBytes : effectiveBytes * 3
                     let impliedTarget = effectiveBytes / 0.25
-                    let sizeRatio     = impliedTarget / refBytes
-                    currentQ          = min(0.95, max(0.31, qBefore * pow(sizeRatio, 0.5)))
+                    currentQ          = min(0.95, max(0.31, qBefore * pow(impliedTarget / refBytes, 0.5)))
 
-                    let newW = Int(naturalSize.width  * currentResScale)
-                    let newH = Int(naturalSize.height * currentResScale)
+                    let (newW, newH) = VideoEncoder.encodeDimensions(naturalSize, scale: currentResScale)
                     EncoderSupport.log.info("Pre-round gate: \(atFloor ? "q at floor" : "phase exhausted") → \(newW)×\(newH) scale=\(String(format:"%.3f",currentResScale)) q \(String(format:"%.3f",qBefore)) → \(String(format:"%.3f",currentQ))")
                     droppedResolution = true
                 }
 
-                let bracketWidth     = (bracketHiQ ?? 1.0) - (bracketLoQ ?? 0.0)
-                let bracketConverged = bracketLoQ != nil && bracketHiQ != nil
-                                    && bracketWidth < 0.008 && totalPassCount > 0
-                let qAtCeiling       = currentQ >= 0.95
-                let stalledAtTop     = qAtCeiling && totalPassCount > hwSlots
-                                    && abs(finalMB * 1_000_000 - prevRoundBestBytes) < 50_000
-
                 if !droppedResolution {
-                    // Exit on phase exhaustion only when the hi bracket is still virtual —
-                    // meaning we never found a real overshoot and can't prove the target is
-                    // reachable at this resolution.  When bracketHiVirtual is false, let RF
-                    // keep converging; bracketConverged or the hard pass cap will stop it.
+                    let bracketWidth = bracketHiQ - bracketLoQ
+                    let stalledAtTop = currentQ >= 0.95 && totalPassCount > hwSlots
+                                    && abs(closestBytes - prevRoundClosestBytes) < 50_000
+
+                    // Phase exhaustion only exits while hi is virtual — with a real hi
+                    // measurement RF keeps converging until bracket/pass-cap stop it.
                     if bracketHiVirtual && roundInPhase >= maxRoundsPerPhase && lastWasOvershoot { break outerLoop }
                     if stalledAtTop {
-                        EncoderSupport.log.info("Pre-round gate: q at ceiling and stalled — source is smaller than target, accepting \(String(format:"%.2f",finalMB)) MB")
+                        EncoderSupport.log.info("Pre-round gate: q at ceiling and stalled — source is smaller than target, accepting \(String(format:"%.2f",closestBytes/1_000_000)) MB")
                         break outerLoop
                     }
-                    // Source is smaller than target: the hi bracket has never been updated by a
-                    // real overshoot (still the virtual seed), and the entire last round was
-                    // undershoots with the lo bracket already near q=1.0.  No matter how high
-                    // we push q, the encoder can't produce a larger file.
-                    if bracketHiVirtual && lastRoundAllUndershoot && (bracketLoQ ?? 0) >= 0.90 {
-                        EncoderSupport.log.info("Pre-round gate: source is smaller than target (best \(String(format:"%.2f",bestUndershootMB/1_000_000)) MB at q=\(String(format:"%.3f",bracketLoQ ?? 0))) — accepting")
+                    // Source is smaller than target: hi never measured, last round all
+                    // undershoots, and lo already near q=1.0 — no q can fill the target.
+                    if bracketHiVirtual && lastRoundAllUndershoot && bracketLoQ >= 0.90 {
+                        EncoderSupport.log.info("Pre-round gate: source is smaller than target (best \(String(format:"%.2f",bestUndershootBytes/1_000_000)) MB at q=\(String(format:"%.3f",bracketLoQ))) — accepting")
                         break outerLoop
                     }
-                    if bracketConverged {
-                        EncoderSupport.log.info("Pre-round gate: bracket converged (width \(String(format:"%.4f",bracketWidth))) — accepting best undershoot \(String(format:"%.2f",bestUndershootMB / 1_000_000)) MB")
+                    if bracketWidth < 0.008 && totalPassCount > 0 {
+                        EncoderSupport.log.info("Pre-round gate: bracket converged (width \(String(format:"%.4f",bracketWidth))) — accepting best undershoot \(String(format:"%.2f",bestUndershootBytes/1_000_000)) MB")
                         break outerLoop
                     }
-                    if totalPassCount >= 16 {
+                    if totalPassCount >= maxTotalPasses {
                         EncoderSupport.log.info("Pre-round gate: hard pass cap (\(totalPassCount)) — accepting best result")
                         break outerLoop
                     }
@@ -410,71 +381,54 @@ final class VideoEncoder: ObservableObject {
                 roundInPhase += 1
 
                 // ── Generate candidate q values ───────────────────────────────
-                let loQ = bracketLoQ ?? 0.10
-                let hiQ = bracketHiQ ?? 1.0
+                let loQ = bracketLoQ, hiQ = bracketHiQ
                 let candidates: [Double]
                 if totalPassCount == 0 {
-                    // First probe of the entire encode: use initialQ derived from the source
-                    // bitrate rather than the RF formula.  The seeded bracket has bracketHiSize
-                    // = max(3× target, full source size), which makes the target look like a
-                    // small fraction of the range and drags the first RF probe far too low
-                    // (e.g. q=0.40 when q=0.60 would be the right neighbourhood).  initialQ
-                    // is already computed from the compression ratio and is a much better seed.
+                    // First probe of the entire encode: use initialQ (from the compression
+                    // ratio), not RF. RF against the virtual hi seed drags this far too low.
                     candidates = [min(0.95, max(0.10, initialQ))]
                 } else if hwSlots == 1 {
-                    // Regula Falsi interpolation for single-slot machines.
-                    // When the hi bracket is still virtual (no real overshoot measured yet) and
-                    // we've had 2+ consecutive all-undershoot rounds, RF keeps interpolating low
-                    // because it anchors against an unrealistically large size estimate.  Force
-                    // a bisection toward q=1.0 instead so we quickly get a real hi measurement.
                     if bracketHiVirtual && loStuckCount >= 2 {
+                        // RF keeps interpolating low against the unrealistically large virtual
+                        // hi estimate. Bisect toward q=1.0 to force a real hi measurement.
                         let bisect = (loQ + 1.0) / 2.0
-                        let guard_ = max(0.001, (1.0 - loQ) * 0.05)
-                        candidates = [min(0.95, max(loQ + guard_, bisect))]
+                        let margin = max(0.001, (1.0 - loQ) * 0.05)
+                        candidates = [min(0.95, max(loQ + margin, bisect))]
                         EncoderSupport.log.info("  bracket hi virtual + stalled — bisecting to q=\(String(format:"%.3f",candidates[0]))")
                     } else if bracketHiSize > bracketLoSize {
-                        // q→size is approximately exponential for HEVC VBR, so linear
-                        // interpolation between bracket endpoints systematically undershoots
-                        // on a convex curve.  Working in log-size space — where the
-                        // exponential becomes linear — gives much more accurate interpolation
-                        // and cuts the number of passes needed by 1–2 on wide brackets.
-                        // Only use log-space when both endpoints are real measurements;
-                        // the 1-byte seed makes log(bracketLoSize) = 0 which collapses t to 1.
+                        // HEVC q→size is roughly exponential, so with two real endpoints
+                        // interpolate in log-size space (linear undershoots a convex curve).
+                        // The 1-byte lo seed would collapse log-space t to 1, so skip it then.
                         let t: Double
                         if !bracketHiVirtual && bracketLoSize > hardCap * 0.01 {
-                            let logLo  = log(bracketLoSize)
-                            let logHi  = log(bracketHiSize)
-                            let logCap = log(hardCap)
-                            t = (logCap - logLo) / (logHi - logLo)
+                            t = (log(hardCap) - log(bracketLoSize)) / (log(bracketHiSize) - log(bracketLoSize))
                         } else {
                             t = (hardCap - bracketLoSize) / (bracketHiSize - bracketLoSize)
                         }
                         let interp = loQ + t * (hiQ - loQ)
-                        let guard_ = max(0.001, (hiQ - loQ) * 0.05)
-                        candidates = [min(hiQ - guard_, max(loQ + guard_, interp))]
+                        let margin = max(0.001, (hiQ - loQ) * 0.05)
+                        candidates = [min(hiQ - margin, max(loQ + margin, interp))]
                     } else {
-                        let ratio = effectiveBytes / max(1.0, finalMB > 0 ? finalMB * 1_000_000 : effectiveBytes * 2.0)
+                        let ratio = effectiveBytes / max(1.0, closestBytes > 0 ? closestBytes : effectiveBytes * 2.0)
                         candidates = [min(0.95, max(0.10, currentQ * ratio))]
                     }
                 } else {
-                    // N > 1: evenly divide bracket into N+1 segments, probe at each division.
-                    // With N=3 and bracket [0.30, 0.70]: probes at 0.40, 0.50, 0.60.
-                    // After one round the bracket collapses to at most 1/(N+1) of its width.
+                    // N > 1: divide the bracket into N+1 segments and probe each division,
+                    // so one round collapses the bracket to ≤ 1/(N+1) of its width.
                     let step = (hiQ - loQ) / Double(hwSlots + 1)
-                    candidates = (1...hwSlots).map { i in loQ + step * Double(i) }
+                    candidates = (1...hwSlots).map { loQ + step * Double($0) }
                 }
 
-                let encW = max(2, Int(naturalSize.width  * currentResScale))
-                let encH = max(2, Int(naturalSize.height * currentResScale))
+                let (encW, encH) = VideoEncoder.encodeDimensions(naturalSize, scale: currentResScale)
 
                 EncoderSupport.log.info("━━ Round \(roundInPhase) [phase \(phaseNumber)/\(maxPhases) slots=\(hwSlots)] q=[\(candidates.map { String(format:"%.3f",$0) }.joined(separator:","))] bracket=[\(String(format:"%.3f",loQ)),\(String(format:"%.3f",hiQ))]")
 
                 publishProgress(EncodingProgress(
-                    framesEncoded: 0, totalFrames: totalFrames,
+                    totalFrames: totalFrames,
                     elapsedSeconds: Date().timeIntervalSince(startDate),
                     isHardwareAccelerated: hwAvailable,
                     passNumber: totalPassCount + 1,
-                    totalPasses: maxRoundsPerPhase * maxPhases * hwSlots,
+                    totalPasses: totalPassesShown,
                     resolutionScale: currentResScale,
                     currentQ: candidates[0],
                     audioBitrate: Int(fixedAudioBps / 1000),
@@ -482,207 +436,153 @@ final class VideoEncoder: ObservableObject {
                 ))
 
                 // ── Run N passes in parallel ───────────────────────────────────
-                var roundResults: [PassResult] = []
                 let roundStart = Date()
-
-                try await withThrowingTaskGroup(of: PassResult.self) { group in
+                let roundResults = try await withThrowingTaskGroup(of: PassResult.self) { group in
                     for (slotIdx, q) in candidates.enumerated() {
-                        let passNum = totalPassCount + slotIdx + 1
-                        let workURL = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("quash_work_\(encodeID.uuidString)_\(slotIdx).mp4")
-                        let abortInfo = AbortInfo()
                         let params = PipelineParams(
-                            config:          config,
-                            outputURL:       workURL,
+                            inputURL:        config.inputURL,
+                            outputURL:       workURL(slot: slotIdx),
                             qualityQ:        q,
                             audioBps:        fixedAudioBps,
-                            naturalSize:     naturalSize,
+                            width:           encW,
+                            height:          encH,
                             resolutionScale: currentResScale,
                             fpsInt:          fpsInt,
-                            keyInterval:     VideoEncoder.keyInterval,
                             totalFrames:     totalFrames,
                             hwAvail:         hwAvailable,
                             cancelFlag:      cancelFlag,
                             startDate:       roundStart,
-                            passNumber:      passNum,
-                            totalPasses:     maxRoundsPerPhase * maxPhases * hwSlots,
-                            hardCap:         hardCap,
-                            abortInfo:       abortInfo,
-                            durationSeconds: duration
+                            passNumber:      totalPassCount + slotIdx + 1,
+                            totalPasses:     totalPassesShown,
+                            hardCap:         hardCap
                         )
                         // Only slot 0 drives the UI progress bar to avoid concurrent writes
                         let drivesUI = slotIdx == 0
 
                         group.addTask(priority: .utility) {
-                            try await VideoEncoder.runPipeline(params: params) { p in
-                                if drivesUI {
-                                    publishProgress(EncodingProgress(
-                                        framesEncoded: p.framesEncoded,
-                                        totalFrames: totalFrames,
-                                        elapsedSeconds: Date().timeIntervalSince(startDate),
-                                        estimatedSecondsRemaining: p.estimatedSecondsRemaining,
-                                        isHardwareAccelerated: hwAvailable,
-                                        passNumber: passNum,
-                                        totalPasses: maxRoundsPerPhase * maxPhases * hwSlots,
-                                        resolutionScale: currentResScale,
-                                        currentFPS: p.currentFPS,
-                                        currentQ: q,
-                                        audioBitrate: Int(fixedAudioBps / 1000),
-                                        encodeWidth: encW, encodeHeight: encH
-                                    ))
-                                }
+                            let outcome = try await VideoEncoder.runPipeline(params: params) { p in
+                                guard drivesUI else { return }
+                                var p = p
+                                p.elapsedSeconds = Date().timeIntervalSince(startDate)  // whole-encode elapsed
+                                publishProgress(p)
                             }
-                            let abort = abortInfo.read()
                             let bytes: Double
-                            if abort.abortedEarly && abort.framesAtAbort > 0 {
-                                let frac = Double(abort.framesAtAbort) / Double(max(1, totalFrames))
-                                let proj = Double(abort.rawBytesAtAbort) / frac
-                                EncoderSupport.log.info("[Pass \(passNum)] aborted at \(abort.framesAtAbort)/\(totalFrames), projected=\(String(format:"%.2f",proj/1_000_000)) MB")
-                                bytes = proj
-                            } else if let attrs = try? FileManager.default.attributesOfItem(atPath: workURL.path) {
-                                bytes = Double((attrs[.size] as? Int64) ?? 0)
-                            } else {
-                                bytes = 0
+                            switch outcome {
+                            case .abortedEarly(let frames, let rawBytes):
+                                // Project the full size so the bracket still gets a measurement.
+                                bytes = Double(rawBytes) * Double(totalFrames) / Double(max(1, frames))
+                                EncoderSupport.log.info("[Pass \(params.passNumber)] aborted at \(frames)/\(totalFrames), projected=\(String(format:"%.2f",bytes/1_000_000)) MB")
+                            case .completed, .cancelled:
+                                bytes = EncoderSupport.fileSize(params.outputURL).map(Double.init) ?? 0
                             }
-                            return PassResult(q: q, bytes: bytes, workURL: workURL, slotIdx: slotIdx)
+                            return PassResult(q: q, bytes: bytes, workURL: params.outputURL)
                         }
                     }
-                    for try await result in group { roundResults.append(result) }
+                    var results: [PassResult] = []
+                    for try await result in group { results.append(result) }
+                    return results.sorted { $0.q < $1.q }
                 }
 
                 totalPassCount += candidates.count
                 if cancelFlag.cancelled { break outerLoop }
 
                 // ── Process round results ──────────────────────────────────────
-                roundResults.sort { $0.q < $1.q }
-
-                var roundNewLoQ:  Double? = nil;  var roundNewLoSize: Double = 0
-                var roundNewHiQ:  Double? = nil;  var roundNewHiSize: Double = Double.infinity
-                var allOvershoot  = true;         var allUndershoot  = true
+                var roundNewLo: PassResult? = nil   // highest-q undershoot
+                var roundNewHi: PassResult? = nil   // lowest-q overshoot
 
                 for result in roundResults {
                     let isOvershoot = result.bytes > hardCap
-                    let mb  = result.bytes / 1_000_000
                     let pct = ((result.bytes / targetBytes) - 1.0) * 100
-                    EncoderSupport.log.info("  q=\(String(format:"%.3f",result.q)) → \(String(format:"%.2f",mb)) MB (\(String(format:"%+.1f",pct))%%) \(isOvershoot ? "OVER" : "under")")
+                    EncoderSupport.log.info("  q=\(String(format:"%.3f",result.q)) → \(String(format:"%.2f",result.bytes/1_000_000)) MB (\(String(format:"%+.1f",pct))%%) \(isOvershoot ? "OVER" : "under")")
 
                     if isOvershoot {
-                        allUndershoot = false
-                        if roundNewHiQ == nil || result.q < roundNewHiQ! {
-                            roundNewHiQ = result.q; roundNewHiSize = result.bytes
-                        }
-                        try? FileManager.default.removeItem(at: result.workURL)
+                        if roundNewHi == nil { roundNewHi = result }   // results are sorted by q
                     } else {
-                        allOvershoot = false
-                        if roundNewLoQ == nil || result.q > roundNewLoQ! {
-                            roundNewLoQ = result.q; roundNewLoSize = result.bytes
-                        }
-                        if result.bytes > bestUndershootMB {
+                        roundNewLo = result
+                        if result.bytes > bestUndershootBytes {
                             let tmpURL = AppDelegate.tmpBestURL(id: encodeID)
-                            try? FileManager.default.removeItem(at: tmpURL)
-                            if EncoderSupport.cloneFile(from: result.workURL, to: tmpURL) {
+                            do {
+                                try EncoderSupport.copyFile(from: result.workURL, to: tmpURL)
                                 bestUndershootURL   = tmpURL
-                                bestUndershootMB    = result.bytes
+                                bestUndershootBytes = result.bytes
                                 bestUndershootScale = currentResScale
                                 EncoderSupport.log.info("  → saved best undershoot: \(String(format:"%.2f",result.bytes/1_000_000)) MB")
+                            } catch {
+                                EncoderSupport.log.error("  → failed to save best undershoot: \(error.localizedDescription)")
                             }
                         }
-                        try? FileManager.default.removeItem(at: result.workURL)
                     }
+                    try? fm.removeItem(at: result.workURL)
                 }
 
                 // Tighten bracket from round results
-                if let lq = roundNewLoQ { bracketLoQ = lq; bracketLoSize = roundNewLoSize }
-                if let hq = roundNewHiQ {
-                    bracketHiQ = hq; bracketHiSize = roundNewHiSize
+                if let lo = roundNewLo { bracketLoQ = lo.q; bracketLoSize = lo.bytes }
+                if let hi = roundNewHi {
+                    bracketHiQ = hi.q; bracketHiSize = hi.bytes
                     bracketHiVirtual = false   // a real overshoot measurement replaced the seed
                 }
 
                 // Illinois modification: stagnation on one side → halve the other's estimate.
-                // Only applied when both bracket endpoints have real measurements.
-                // When bracketHiVirtual is true the hi side is still the un-measured seed;
-                // halving it would push RF too aggressively and cause wild overshoots.
-                // In that case the bisection logic in candidate generation handles stagnation.
+                // Hi side is only halved when it's a real measurement; halving the virtual seed
+                // causes wild overshoots (bisection in candidate generation handles that case).
+                let allOvershoot  = roundNewLo == nil
+                let allUndershoot = roundNewHi == nil
                 if allOvershoot {
                     hiStuckCount += 1; loStuckCount = 0
-                    if hiStuckCount >= 2 {
-                        let halved = bracketLoSize * 0.5
-                        if halved < bracketHiSize { bracketLoSize = halved }
+                    if hiStuckCount >= 2 && bracketLoSize * 0.5 < bracketHiSize {
+                        bracketLoSize *= 0.5
                     }
                 } else if allUndershoot {
                     loStuckCount += 1; hiStuckCount = 0
-                    if loStuckCount >= 2 && !bracketHiVirtual && bracketHiQ != nil {
-                        // Illinois: hi side has a real measurement — safe to halve its estimate
-                        let halved = bracketHiSize * 0.5
-                        if halved > bracketLoSize { bracketHiSize = halved }
+                    if loStuckCount >= 2 && !bracketHiVirtual && bracketHiSize * 0.5 > bracketLoSize {
+                        bracketHiSize *= 0.5
                     }
                 } else {
                     loStuckCount = 0; hiStuckCount = 0
                 }
-
                 lastRoundAllUndershoot = allUndershoot
 
                 // Update tracking for next pre-round gate
-                prevRoundBestBytes = finalMB * 1_000_000
+                prevRoundClosestBytes = closestBytes
                 if let closest = roundResults.min(by: { abs($0.bytes - hardCap) < abs($1.bytes - hardCap) }) {
-                    finalMB       = closest.bytes / 1_000_000
-                    finalResScale = currentResScale
-                    currentQ      = closest.q
+                    closestBytes = closest.bytes
+                    currentQ     = closest.q
                 }
 
                 // ── Success check ──────────────────────────────────────────────
-                if roundResults.contains(where: { $0.bytes >= softFloor && $0.bytes <= hardCap }) {
-                    if let hit = roundResults.first(where: { $0.bytes >= softFloor && $0.bytes <= hardCap }) {
-                        EncoderSupport.log.info("✓ Within budget — q=\(String(format:"%.3f",hit.q)) \(String(format:"%.2f",hit.bytes/1_000_000)) MB")
-                    }
+                if let hit = roundResults.first(where: { $0.bytes >= softFloor && $0.bytes <= hardCap }) {
+                    EncoderSupport.log.info("✓ Within budget — q=\(String(format:"%.3f",hit.q)) \(String(format:"%.2f",hit.bytes/1_000_000)) MB")
                     break outerLoop
                 }
             }
 
             // ── Post-loop: handle cancel ───────────────────────────────────────
             if cancelFlag.cancelled {
-                for i in 0..<hwSlots {
-                    let url = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("quash_work_\(encodeID.uuidString)_\(i).mp4")
-                    try? FileManager.default.removeItem(at: url)
-                }
-                if let tmp = bestUndershootURL, FileManager.default.fileExists(atPath: tmp.path) {
-                    let savedMB = bestUndershootMB / 1_000_000
+                for slot in 0..<hwSlots { try? fm.removeItem(at: workURL(slot: slot)) }
+                var result = EncodingResult.cancelled
+                if let tmp = bestUndershootURL {
+                    let savedMB = bestUndershootBytes / 1_000_000
                     do {
-                        try? FileManager.default.removeItem(at: config.outputURL)
                         try EncoderSupport.copyFile(from: tmp, to: config.outputURL)
-                        try? FileManager.default.removeItem(at: tmp)
                         EncoderSupport.log.info("Cancel: saved best undershoot \(String(format:"%.2f",savedMB)) MB → \(config.outputURL.lastPathComponent)")
-                        publishState(.done(.cancelledWithResult(outputURL: config.outputURL, sizeMB: savedMB)))
+                        result = .cancelledWithResult(outputURL: config.outputURL, sizeMB: savedMB)
                     } catch {
-                        try? FileManager.default.removeItem(at: tmp)
                         EncoderSupport.log.error("Cancel: failed to save undershoot — \(error.localizedDescription)")
-                        publishState(.done(.cancelled))
-                        return
                     }
-                } else {
-                    if let tmp = bestUndershootURL { try? FileManager.default.removeItem(at: tmp) }
-                    publishState(.done(.cancelled))
+                    try? fm.removeItem(at: tmp)
                 }
+                publishState(.done(result))
                 return
             }
 
             // ── Copy best result to final destination ──────────────────────────
-            guard let srcURL = bestUndershootURL,
-                  FileManager.default.fileExists(atPath: srcURL.path) else {
+            guard let srcURL = bestUndershootURL, fm.fileExists(atPath: srcURL.path) else {
                 throw EncoderError.outputMissing
             }
 
-            EncoderSupport.log.info("Copying result to destination…")
-            publishProgress(EncodingProgress(
-                elapsedSeconds: Date().timeIntervalSince(startDate),
-                isHardwareAccelerated: hwAvailable,
-                isCopying: true, copyProgress: 0
-            ))
-
-            // Write to the configured output path.
             // Directory-level sandbox access is granted before encoding starts
-            // (BatchQueue resolves the outputDirectoryBookmark via NSOpenPanel).
+            // (BatchQueue starts accessing the item's outputDirectoryURL).
+            EncoderSupport.log.info("Copying result to destination…")
             try EncoderSupport.copyFile(from: srcURL, to: config.outputURL) { pct in
                 publishProgress(EncodingProgress(
                     elapsedSeconds: Date().timeIntervalSince(startDate),
@@ -690,19 +590,17 @@ final class VideoEncoder: ObservableObject {
                     isCopying: true, copyProgress: pct
                 ))
             }
-            let finalOutputURL = config.outputURL
-            try? FileManager.default.removeItem(at: srcURL)
+            try? fm.removeItem(at: srcURL)
 
-            let finalAttrs  = try FileManager.default.attributesOfItem(atPath: finalOutputURL.path)
-            let finalOnDisk = Double((finalAttrs[.size] as? Int64) ?? 0) / 1_000_000
+            let finalOnDisk = Double(EncoderSupport.fileSize(config.outputURL) ?? 0) / 1_000_000
             let wallTime    = Date().timeIntervalSince(startDate)
             EncoderSupport.log.info("━━━ Done — on-disk: \(String(format:"%.2f",finalOnDisk)) MB in \(String(format:"%.1f",wallTime))s (target: \(String(format:"%.2f",config.targetFileSizeMB)) MB)")
             if finalOnDisk > config.targetFileSizeMB {
                 EncoderSupport.log.warning("⚠️ \(String(format:"%.2f",finalOnDisk)) MB exceeds target \(String(format:"%.2f",config.targetFileSizeMB)) MB")
             }
-            publishState(.done(.success(outputURL: finalOutputURL,
+            publishState(.done(.success(outputURL: config.outputURL,
                                         finalSizeMB: finalOnDisk, duration: wallTime,
-                                        resolutionScale: finalResScale)))
+                                        resolutionScale: bestUndershootScale)))
         } catch {
             EncoderSupport.log.error("Encode failed: \(error.localizedDescription)")
             publishState(.done(.failure(error.localizedDescription)))
@@ -711,32 +609,32 @@ final class VideoEncoder: ObservableObject {
 
     // MARK: - Cancel
 
+    /// Requests cancellation. The encode stops at its next pump iteration, saves the best
+    /// under-target attempt if there is one, then publishes `.done(.cancelled)` or
+    /// `.done(.cancelledWithResult)`. State is deliberately not changed here — observers
+    /// must keep resources (e.g. output-directory access) alive until that final state.
     func cancel() {
         EncoderSupport.log.info("Cancel requested")
         cancelFlag.cancelled = true
-        state = .done(.cancelled)
     }
 
     // MARK: - Pipeline
 
-    private static func runPipeline(
+    private nonisolated static func runPipeline(
         params: PipelineParams,
         onProgress: @Sendable @escaping (EncodingProgress) -> Void
-    ) async throws {
+    ) async throws -> PipelineOutcome {
 
-        let encodeW = max(2, Int(params.naturalSize.width  * params.resolutionScale))
-        let encodeH = max(2, Int(params.naturalSize.height * params.resolutionScale))
-        let finalW  = encodeW % 2 == 0 ? encodeW : encodeW - 1
-        let finalH  = encodeH % 2 == 0 ? encodeH : encodeH - 1
+        let tag = "[Pass \(params.passNumber)]"
+        EncoderSupport.log.info("\(tag) \(params.width)×\(params.height) q=\(String(format:"%.3f",params.qualityQ)) audio=\(Int(params.audioBps/1000))kbps hw=\(params.hwAvail)")
 
-        EncoderSupport.log.info("[Pass \(params.passNumber)] \(finalW)×\(finalH) q=\(String(format:"%.3f",params.qualityQ)) audio=\(Int(params.audioBps/1000))kbps hw=\(params.hwAvail)")
-
-        let asset = AVURLAsset(url: params.config.inputURL)
+        let asset = AVURLAsset(url: params.inputURL)
 
         // ── Reader ───────────────────────────────────────────────────────────
-        let reader      = try AVAssetReader(asset: asset)
-        let videoTracks = try await asset.loadTracks(withMediaType: .video)
-        guard let videoTrack = videoTracks.first else { throw EncoderError.noVideoTrack }
+        let reader = try AVAssetReader(asset: asset)
+        guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
+            throw EncoderError.noVideoTrack
+        }
 
         let readerVideo = AVAssetReaderTrackOutput(
             track: videoTrack,
@@ -746,48 +644,31 @@ final class VideoEncoder: ObservableObject {
         reader.add(readerVideo)
 
         // Audio: always encode if present — never dropped
-        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
-        var readerAudio: AVAssetReaderTrackOutput? = nil
-        var srcChannels    = 2
-        var srcSampleRate  = 44_100.0
-
-        if let audioTrack = audioTracks.first {
-            let fmtDescs = try await audioTrack.load(.formatDescriptions)
-            if let fmt = fmtDescs.first {
-                let asbd      = CMAudioFormatDescriptionGetStreamBasicDescription(fmt)?.pointee
-                srcChannels   = Int(asbd?.mChannelsPerFrame ?? 2)
-                srcSampleRate = asbd?.mSampleRate ?? 44_100
+        var audio: (reader: AVAssetReaderTrackOutput, writer: AVAssetWriterInput)? = nil
+        var srcChannels   = 2
+        var srcSampleRate = 44_100.0
+        let audioTrack = try await asset.loadTracks(withMediaType: .audio).first
+        if let audioTrack {
+            if let fmt = try await audioTrack.load(.formatDescriptions).first,
+               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt)?.pointee {
+                srcChannels   = Int(asbd.mChannelsPerFrame)
+                srcSampleRate = asbd.mSampleRate
             }
-            EncoderSupport.log.info("[Pass \(params.passNumber)] Source audio: \(srcChannels)ch @ \(Int(srcSampleRate))Hz")
-            let ao = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: [
-                AVFormatIDKey:             kAudioFormatLinearPCM,
-                AVLinearPCMIsBigEndianKey: false,
-                AVLinearPCMIsFloatKey:     false,
-                AVLinearPCMBitDepthKey:    16,
-            ])
-            ao.alwaysCopiesSampleData = false
-            reader.add(ao)
-            readerAudio = ao
+            EncoderSupport.log.info("\(tag) Source audio: \(srcChannels)ch @ \(Int(srcSampleRate))Hz")
         }
 
         // ── Writer ───────────────────────────────────────────────────────────
         try? FileManager.default.removeItem(at: params.outputURL)
         let writer = try AVAssetWriter(outputURL: params.outputURL, fileType: .mp4)
 
-        // VBR quality mode: the encoder decides bits-per-frame to meet the
-        // perceptual quality target. B-frames are enabled so it can redistribute
-        // bits across the GOP freely.
-        //
-        // NOTE: AverageBitRate was previously used as a soft hint to cap overshoots,
-        // but Apple's hardware HEVC encoder treats it as a hard ceiling that overrides
-        // the Quality parameter. This made the q→size mapping non-monotonic (different
-        // behavior with/without the hint) and caused the Regula Falsi loop to oscillate
-        // instead of converging. Quality alone is the correct single lever.
+        // VBR quality mode is the single lever. Do NOT add AverageBitRate: Apple's HW
+        // HEVC encoder treats it as a hard ceiling that overrides Quality, breaking the
+        // monotonic q→size mapping the Regula Falsi loop depends on.
         var compressionProps: [String: Any] = [
-            kVTCompressionPropertyKey_Quality as String:          params.qualityQ,
-            AVVideoMaxKeyFrameIntervalKey:                        params.keyInterval,
-            AVVideoExpectedSourceFrameRateKey:                    params.fpsInt,
-            AVVideoAllowFrameReorderingKey:                       true,
+            kVTCompressionPropertyKey_Quality as String: params.qualityQ,
+            AVVideoMaxKeyFrameIntervalKey:               VideoEncoder.keyInterval,
+            AVVideoExpectedSourceFrameRateKey:           params.fpsInt,
+            AVVideoAllowFrameReorderingKey:              true,
         ]
         if params.hwAvail {
             compressionProps[kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder as String] = true
@@ -795,190 +676,155 @@ final class VideoEncoder: ObservableObject {
 
         let writerVideo = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey:                 AVVideoCodecType.hevc,
-            AVVideoWidthKey:                 finalW,
-            AVVideoHeightKey:                finalH,
+            AVVideoWidthKey:                 params.width,
+            AVVideoHeightKey:                params.height,
             AVVideoCompressionPropertiesKey: compressionProps,
         ])
         writerVideo.expectsMediaDataInRealTime = false
         writerVideo.transform = try await videoTrack.load(.preferredTransform)
         writer.add(writerVideo)
 
-        var writerAudio: AVAssetWriterInput? = nil
-        if readerAudio != nil {
+        if let audioTrack {
+            let ar = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: [
+                AVFormatIDKey:             kAudioFormatLinearPCM,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsFloatKey:     false,
+                AVLinearPCMBitDepthKey:    16,
+            ])
+            ar.alwaysCopiesSampleData = false
+            reader.add(ar)
+
             let outChannels   = min(srcChannels, 2)
             let outSampleRate = srcSampleRate >= 44_100 ? 44_100.0 : 22_050.0
             let safeBps       = max(params.audioBps, outChannels == 1 ? 32_000 : VideoEncoder.aacFloorBps)
-            EncoderSupport.log.info("[Pass \(params.passNumber)] Audio out: \(Int(safeBps/1000))kbps \(outChannels)ch @ \(Int(outSampleRate))Hz")
-            let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+            EncoderSupport.log.info("\(tag) Audio out: \(Int(safeBps/1000))kbps \(outChannels)ch @ \(Int(outSampleRate))Hz")
+            let aw = AVAssetWriterInput(mediaType: .audio, outputSettings: [
                 AVFormatIDKey:         kAudioFormatMPEG4AAC,
                 AVEncoderBitRateKey:   Int(safeBps),
                 AVSampleRateKey:       outSampleRate,
                 AVNumberOfChannelsKey: outChannels,
             ])
-            ai.expectsMediaDataInRealTime = false
-            writer.add(ai)
-            writerAudio = ai
+            aw.expectsMediaDataInRealTime = false
+            writer.add(aw)
+            audio = (ar, aw)
         }
 
         // ── Start ────────────────────────────────────────────────────────────
         guard reader.startReading() else {
-            EncoderSupport.log.error("[Pass \(params.passNumber)] reader.startReading failed: \(reader.error?.localizedDescription ?? "?")")
+            EncoderSupport.log.error("\(tag) reader.startReading failed: \(reader.error?.localizedDescription ?? "?")")
             throw reader.error ?? EncoderError.exportSessionFailed
         }
         guard writer.startWriting() else {
-            EncoderSupport.log.error("[Pass \(params.passNumber)] writer.startWriting failed: \(writer.error?.localizedDescription ?? "?")")
+            EncoderSupport.log.error("\(tag) writer.startWriting failed: \(writer.error?.localizedDescription ?? "?")")
             throw writer.error ?? EncoderError.exportSessionFailed
         }
         writer.startSession(atSourceTime: .zero)
-        EncoderSupport.log.info("[Pass \(params.passNumber)] Pumping…")
+        EncoderSupport.log.info("\(tag) Pumping…")
+
+        func abandon() {
+            writer.cancelWriting()
+            reader.cancelReading()
+        }
 
         // ── Pump ─────────────────────────────────────────────────────────────
         var frames    = 0
         var videoDone = false
-        var audioDone = (readerAudio == nil)
+        var audioDone = (audio == nil)
 
         while !videoDone || !audioDone {
             if params.cancelFlag.cancelled {
-                EncoderSupport.log.info("[Pass \(params.passNumber)] Cancelled at frame \(frames)")
-                if !videoDone { writerVideo.markAsFinished() }
-                if !audioDone { writerAudio?.markAsFinished() }
-                writer.cancelWriting(); reader.cancelReading()
-                return
+                EncoderSupport.log.info("\(tag) Cancelled at frame \(frames)")
+                abandon()
+                return .cancelled
             }
 
-            // Track whether any I/O was performed this iteration.
-            // If nothing is ready, sleep to avoid a hot spin.
-            // NOTE: the original condition `!videoDone && !writerVideo.isReadyForMoreMediaData
-            //       && !audioDone && !(writerAudio?.isReadyForMoreMediaData ?? true)` had two bugs:
-            //   1. !(nil ?? true) = false → sleep never fires when there is no audio track.
-            //   2. After audio drains, !audioDone = false → sleep never fires while waiting
-            //      for the final video frames.
-            // With N parallel passes sharing the hardware encoder these hot spins saturate
-            // all CPU cores and starve the encoder, explaining the fps drop from 60 → 10.
+            // Sleep at the bottom of the loop whenever neither track did any I/O.
+            // Don't narrow this to "no track ready": that hot-spins with no audio track
+            // or after audio drains, starving the shared HW encoder (60 → 10 fps with
+            // parallel passes).
             var didWork = false
 
             if !videoDone && writerVideo.isReadyForMoreMediaData {
+                didWork = true
                 if let sample = readerVideo.copyNextSampleBuffer() {
                     if !writerVideo.append(sample) {
-                        EncoderSupport.log.error("[Pass \(params.passNumber)] Video append failed @ \(frames): \(writer.error?.localizedDescription ?? "?")")
+                        EncoderSupport.log.error("\(tag) Video append failed @ \(frames): \(writer.error?.localizedDescription ?? "?")")
                     }
                     frames += 1
-                    didWork = true
 
                     if frames % 10 == 0 {
                         let pct     = min(1.0, Double(frames) / Double(params.totalFrames))
                         let elapsed = Date().timeIntervalSince(params.startDate)
-                        let eta: Double? = pct > 0.02 ? elapsed / pct * (1 - pct) : nil
-                        let fps     = elapsed > 0 ? Double(frames) / elapsed : 0
                         onProgress(EncodingProgress(
                             framesEncoded: frames, totalFrames: params.totalFrames,
-                            elapsedSeconds: elapsed, estimatedSecondsRemaining: eta,
+                            elapsedSeconds: elapsed,
+                            estimatedSecondsRemaining: pct > 0.02 ? elapsed / pct * (1 - pct) : nil,
                             isHardwareAccelerated: params.hwAvail,
                             passNumber: params.passNumber, totalPasses: params.totalPasses,
                             resolutionScale: params.resolutionScale,
-                            currentFPS: fps,
+                            currentFPS: elapsed > 0 ? Double(frames) / elapsed : 0,
                             currentQ: params.qualityQ,
                             audioBitrate: Int(params.audioBps / 1000),
-                            encodeWidth: finalW, encodeHeight: finalH
+                            encodeWidth: params.width, encodeHeight: params.height
                         ))
                     }
 
-                    if frames % 100 == 0 {
-                        let e      = Date().timeIntervalSince(params.startDate)
-                        let fpsStr = String(format: "%.1f", e > 0 ? Double(frames) / e : 0)
-                        EncoderSupport.log.debug("[Pass \(params.passNumber)] Frame \(frames)/\(params.totalFrames) @ \(fpsStr) fps")
+                    // ── Early abort (every 100 frames, while ≥5% remains) ─────
+                    //   A. On-disk bytes already exceed hardCap — can only grow.
+                    //   B. Once ≥40% encoded, projected size > 2× hardCap.
+                    // The 40% / 2× thresholds are deliberately conservative: tighter values
+                    // false-abort on complex openings. Borderline overshoots run to completion
+                    // so the bracket gets a real measurement.
+                    let encodedFraction = Double(frames) / Double(params.totalFrames)
+                    if frames % 100 == 0, encodedFraction < 0.95,
+                       let currentBytes = EncoderSupport.fileSize(params.outputURL), currentBytes > 0 {
+                        let alreadyOver   = Double(currentBytes) > params.hardCap
+                        let projected     = Double(currentBytes) / encodedFraction
+                        let projectedOver = encodedFraction >= 0.40 && projected > params.hardCap * 2.0
 
-                        // ── Early-abort ───────────────────────────────────────
-                        // Two conditions — either is sufficient to abort:
-                        //   A. On-disk bytes already exceed hardCap: the partial file
-                        //      is already over budget; it can only grow from here.
-                        //   B. Proportional projection: (on-disk bytes / encoded fraction)
-                        //      estimates the final file size. Abort when the projection
-                        //      is >150% of hardCap and at least 10% of frames are done.
-                        //      This catches moderate overshoots (1.1x–2x) that condition A
-                        //      would miss because the partial file only reaches hardCap
-                        //      after >67% of frames are encoded (where pctRemaining ≤ 0.33).
-                        let framesRemaining  = params.totalFrames - frames
-                        let pctRemaining     = Double(framesRemaining) / Double(params.totalFrames)
-                        let encodedFraction  = Double(frames) / Double(params.totalFrames)
-
-                        if pctRemaining > 0.05,   // at least 5% of frames remaining (worth aborting)
-                           let attrs = try? FileManager.default.attributesOfItem(atPath: params.outputURL.path),
-                           let currentBytes = attrs[.size] as? Int64, currentBytes > 0 {
-
-                            let alreadyOver = Double(currentBytes) > params.hardCap
-                            // Projection is only reliable once enough of the video is encoded.
-                            // Requiring 40% avoids false aborts from high-complexity opening
-                            // segments that skew the running average.  The 2× multiplier
-                            // reserves early-abort for clear-cut cases; borderline overshoots
-                            // run to completion and give the bracket a real measurement.
-                            let projected   = encodedFraction >= 0.40
-                                ? Double(currentBytes) / encodedFraction
-                                : Double.infinity
-                            let projectedOver = encodedFraction >= 0.40 && projected > params.hardCap * 2.0
-
-                            if alreadyOver || projectedOver {
-                                let tag = alreadyOver ? "over" : "projected"
-                                EncoderSupport.log.info("[Pass \(params.passNumber)] Early abort (\(tag)): current=\(String(format:"%.2f",Double(currentBytes)/1_000_000))MB projected=\(String(format:"%.2f",projected/1_000_000))MB cap=\(String(format:"%.2f",params.hardCap/1_000_000))MB \(String(format:"%.0f",pctRemaining*100))%% remaining")
-                                params.abortInfo.setAborted(frames: frames, rawBytes: currentBytes)
-                                if !videoDone { writerVideo.markAsFinished() }
-                                if !audioDone { writerAudio?.markAsFinished() }
-                                writer.cancelWriting(); reader.cancelReading()
-                                return
-                            }
+                        if alreadyOver || projectedOver {
+                            EncoderSupport.log.info("\(tag) Early abort (\(alreadyOver ? "over" : "projected")): current=\(String(format:"%.2f",Double(currentBytes)/1_000_000))MB projected=\(String(format:"%.2f",projected/1_000_000))MB cap=\(String(format:"%.2f",params.hardCap/1_000_000))MB \(String(format:"%.0f",(1 - encodedFraction)*100))%% remaining")
+                            abandon()
+                            return .abortedEarly(frames: frames, bytes: currentBytes)
                         }
                     }
                 } else {
-                    EncoderSupport.log.info("[Pass \(params.passNumber)] Video drained at frame \(frames)")
+                    EncoderSupport.log.info("\(tag) Video drained at frame \(frames)")
                     writerVideo.markAsFinished(); videoDone = true
-                    didWork = true
                 }
             }
 
-            if !audioDone, let ra = readerAudio, let wa = writerAudio {
-                if wa.isReadyForMoreMediaData {
-                    if let sample = ra.copyNextSampleBuffer() {
-                        if !wa.append(sample) {
-                            EncoderSupport.log.error("[Pass \(params.passNumber)] Audio append failed: \(writer.error?.localizedDescription ?? "?")")
-                        }
-                        didWork = true
-                    } else {
-                        EncoderSupport.log.info("[Pass \(params.passNumber)] Audio drained")
-                        wa.markAsFinished(); audioDone = true
-                        didWork = true
+            if !audioDone, let audio, audio.writer.isReadyForMoreMediaData {
+                didWork = true
+                if let sample = audio.reader.copyNextSampleBuffer() {
+                    if !audio.writer.append(sample) {
+                        EncoderSupport.log.error("\(tag) Audio append failed: \(writer.error?.localizedDescription ?? "?")")
                     }
+                } else {
+                    EncoderSupport.log.info("\(tag) Audio drained")
+                    audio.writer.markAsFinished(); audioDone = true
                 }
             }
 
-            // Sleep when neither track had data ready, regardless of which tracks are
-            // present or whether audio has finished. This replaces the previous narrow
-            // condition that left no-audio content and post-audio-drain video in a hot spin.
             if !didWork {
-                try await Task.sleep(nanoseconds: 5_000_000)
+                try await Task.sleep(for: .milliseconds(5))
             }
         }
 
-        if let err = reader.error {
-            EncoderSupport.log.error("[Pass \(params.passNumber)] Reader error: \(err.localizedDescription)")
-        }
-
-        EncoderSupport.log.info("[Pass \(params.passNumber)] Finishing writer…")
+        EncoderSupport.log.info("\(tag) Finishing writer…")
         await writer.finishWriting()
-        if let err = writer.error {
-            EncoderSupport.log.error("[Pass \(params.passNumber)] finishWriting error: \(err.localizedDescription)")
+        if let err = writer.error ?? reader.error {
+            EncoderSupport.log.error("\(tag) finish error: \(err.localizedDescription)")
             throw err
         }
-        if let err = reader.error {
-            EncoderSupport.log.error("[Pass \(params.passNumber)] Reader error post-finish: \(err.localizedDescription)")
-            throw err
-        }
-        EncoderSupport.log.info("[Pass \(params.passNumber)] ✓ Complete")
+        EncoderSupport.log.info("\(tag) ✓ Complete")
+        return .completed
     }
 }
 
 // MARK: - Errors
 
-enum EncoderError: LocalizedError {
+nonisolated enum EncoderError: LocalizedError {
     case noVideoTrack, zeroDuration, exportSessionFailed, outputMissing
     case targetTooSmallForAudio(targetMB: Double, minimumMB: Double, durationSeconds: Double)
     case targetTooSmallForContainer(targetMB: Double, overheadMB: Double)
