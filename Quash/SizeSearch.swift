@@ -37,12 +37,13 @@ nonisolated struct SizeSearch {
         case converged          // bracket narrower than the encoder can resolve
         case passCap            // pass budget used up
         case sourceSmaller      // even the highest quality can't fill the target
-        case unreachable        // overshoots even at the lowest quality and resolution
+        case unreachable        // nothing fit: overshoots even at the lowest quality and scale
     }
 
     // MARK: Configuration
 
-    /// Largest acceptable output, in bytes.
+    /// Largest acceptable output file, in bytes: the user's target. Measured sizes
+    /// are whole files, container included, so compare them with the real target.
     let cap: Double
     /// Outputs at or above this are good enough to stop (90% of `cap`).
     let softFloor: Double
@@ -74,11 +75,13 @@ nonisolated struct SizeSearch {
     private let sourceSizeEstimate: Double
 
     private var loQ = SizeSearch.minQ, loBytes = 1.0      // 1-byte seed until a real undershoot
+    private var loVirtual = true
     private var hiQ = 1.0, hiBytes: Double                // virtual seed until a real overshoot
     private var hiVirtual = true
     private var loStuck = 0, hiStuck = 0
     private var lastRoundAllUnder = false
     private var hitBand = false
+    private var lastWasOvershoot: Bool { closestBytes > cap }
 
     /// - Parameters:
     ///   - cap: largest acceptable output in bytes.
@@ -102,61 +105,56 @@ nonisolated struct SizeSearch {
     mutating func nextStep() -> Step {
         if hitBand { return .finished(.hit) }
 
-        let lastWasOvershoot = closestBytes > cap
-        var droppedResolution = false
-        let maxRoundsPerPhase = 6
-        while allowResolutionReduce && phase < Self.maxPhases {
-            let phaseExhausted = roundInPhase >= maxRoundsPerPhase && lastWasOvershoot
-            let resFloor = max(Self.minQ, 0.30 * scale)
-            let atFloor  = currentQ <= resFloor && lastWasOvershoot
-            guard atFloor || (phaseExhausted && hiVirtual) else { break }
-
-            let qBefore = currentQ
+        // Drop resolution once the last round overshot at (or below) the quality floor
+        // for this scale. Below ~0.30 at full size the picture falls apart, so a smaller
+        // frame at higher quality looks better. At ¼ scale and below the floor is minQ
+        // itself, reached by the lo-floor probe at minQ + 0.001.
+        let resFloor = max(Self.minQ, 0.30 * scale)
+        let atFloor = currentQ <= max(resFloor, Self.minQ + 0.0011) && lastWasOvershoot
+        if allowResolutionReduce && phase < Self.maxPhases && atFloor {
             scale *= 0.5
             phase += 1
-            roundInPhase = 0
-            loQ = Self.minQ; loBytes = 1.0
-            hiQ = 1.0; hiBytes = max(cap * 3.0, sourceSizeEstimate * scale * scale)
+            loQ = Self.minQ; loBytes = 1.0; loVirtual = true
+            hiQ = 1.0; hiBytes = max(cap * 3.0, sourceSizeEstimate * scale * scale); hiVirtual = true
             loStuck = 0; hiStuck = 0
             prevClosestBytes = 0
-            hiVirtual = true
             lastRoundAllUnder = false
-
-            let refBytes = closestBytes > 0 ? closestBytes : cap * 3
-            currentQ = min(0.95, max(0.31, qBefore * pow((cap / 0.25) / refBytes, 0.5)))
-            EncoderSupport.log.info("Pre-round gate: \(atFloor ? "q at floor" : "phase exhausted") → scale=\(String(format:"%.3f",scale)) q \(String(format:"%.3f",qBefore)) → \(String(format:"%.3f",currentQ))")
-            droppedResolution = true
-        }
-
-        if !droppedResolution {
-            let width = hiQ - loQ
+            EncoderSupport.log.info("Pre-round gate: q \(String(format:"%.3f",currentQ)) at floor → scale=\(String(format:"%.3f",scale))")
+        } else {
+            // A real overshoot at the lowest quality: nothing at this scale can fit.
+            if !hiVirtual && hiQ <= Self.minQ + 0.0011 {
+                EncoderSupport.log.info("Pre-round gate: overshoots at the lowest quality")
+                return finish(.unreachable)
+            }
             let stalledAtTop = currentQ >= 0.95 && passCount > slots
                             && abs(closestBytes - prevClosestBytes) < 50_000
-            if hiVirtual && roundInPhase >= maxRoundsPerPhase && lastWasOvershoot { return .finished(.passCap) }
             if stalledAtTop {
                 EncoderSupport.log.info("Pre-round gate: q at ceiling and stalled — source is smaller than target")
-                return .finished(.sourceSmaller)
+                return finish(.sourceSmaller)
             }
             if hiVirtual && lastRoundAllUnder && loQ >= 0.90 {
                 EncoderSupport.log.info("Pre-round gate: source is smaller than target (q=\(String(format:"%.3f",loQ)))")
-                return .finished(.sourceSmaller)
+                return finish(.sourceSmaller)
             }
+            let width = hiQ - loQ
             if width < Self.convergedWidth && passCount > 0 {
                 EncoderSupport.log.info("Pre-round gate: bracket converged (width \(String(format:"%.4f",width)))")
-                return .finished(.converged)
+                return finish(.converged)
             }
             if passCount >= Self.maxTotalPasses {
                 EncoderSupport.log.info("Pre-round gate: hard pass cap (\(passCount))")
-                return .finished(.passCap)
+                return finish(.passCap)
             }
         }
 
-        roundInPhase += 1
         round += 1
         return .encode(qualities: candidates(), scale: scale)
     }
 
-    private var roundInPhase = 0
+    /// Any stop without an under-cap result means the target couldn't be reached.
+    private func finish(_ reason: Reason) -> Step {
+        .finished(best == nil ? .unreachable : reason)
+    }
 
     private func candidates() -> [Double] {
         if passCount == 0 {
@@ -170,26 +168,29 @@ nonisolated struct SizeSearch {
             let step = (hiQ - loQ) / Double(slots + 1)
             return (1...slots).map { loQ + step * Double($0) }
         }
+        if loVirtual && hiStuck >= 1 {
+            // Every pass so far overshot. Against the 1-byte lo seed, regula falsi only
+            // creeps down from above, so measure the lowest quality directly: either it
+            // fits (and becomes a real lo end) or the target is unreachable here.
+            return [loQ + 0.001]
+        }
         if hiVirtual && loStuck >= 2 {
             // RF keeps interpolating low against the virtual hi estimate. Bisect toward
             // q=1.0 to force a real hi measurement.
             let margin = max(0.001, (1.0 - loQ) * 0.05)
             return [min(Self.maxProbeQ, max(loQ + margin, (loQ + 1.0) / 2.0))]
         }
-        if hiBytes > loBytes {
-            // q→size is roughly exponential: with two real ends, interpolate in log space.
-            // (The 1-byte lo seed would collapse log-space t to 1, so skip it then.)
-            let t: Double
-            if !hiVirtual && loBytes > cap * 0.01 {
-                t = (log(cap) - log(loBytes)) / (log(hiBytes) - log(loBytes))
-            } else {
-                t = (cap - loBytes) / (hiBytes - loBytes)
-            }
-            let margin = max(0.001, (hiQ - loQ) * 0.05)
-            return [min(hiQ - margin, max(loQ + margin, loQ + t * (hiQ - loQ)))]
+        // Regula falsi. hiBytes > cap ≥ loBytes always holds, so t is in (0, 1].
+        // q→size is roughly exponential: with two real ends, interpolate in log space.
+        // (The 1-byte lo seed would collapse log-space t to 1, so skip it then.)
+        let t: Double
+        if !hiVirtual && loBytes > cap * 0.01 {
+            t = (log(cap) - log(loBytes)) / (log(hiBytes) - log(loBytes))
+        } else {
+            t = (cap - loBytes) / (hiBytes - loBytes)
         }
-        let ratio = cap / max(1.0, closestBytes > 0 ? closestBytes : cap * 2.0)
-        return [min(Self.maxProbeQ, max(Self.minQ, currentQ * ratio))]
+        let margin = max(0.001, (hiQ - loQ) * 0.05)
+        return [min(hiQ - margin, max(loQ + margin, loQ + t * (hiQ - loQ)))]
     }
 
     /// Record the measured size of each pass from the last `.encode` step.
@@ -213,17 +214,20 @@ nonisolated struct SizeSearch {
             }
         }
 
-        if let lo = newLo { loQ = lo.q; loBytes = lo.bytes }
+        if let lo = newLo { loQ = lo.q; loBytes = lo.bytes; loVirtual = false }
         if let hi = newHi { hiQ = hi.q; hiBytes = hi.bytes; hiVirtual = false }
 
-        // Illinois: when a round lands entirely on one side, adjust the retained end.
+        // Illinois: when rounds keep landing on one side, halve the retained end's
+        // error in log space (pull its size toward the cap) so the next interpolation
+        // jumps further. The seeds are left alone: the lo-floor probe and the bisection
+        // toward q = 1.0 handle those.
         let allOver = newLo == nil, allUnder = newHi == nil
         if allOver {
             hiStuck += 1; loStuck = 0
-            if hiStuck >= 2 && loBytes * 0.5 < hiBytes { loBytes *= 0.5 }
+            if hiStuck >= 2 && loBytes > cap * 0.01 { loBytes = (loBytes * cap).squareRoot() }
         } else if allUnder {
             loStuck += 1; hiStuck = 0
-            if loStuck >= 2 && !hiVirtual && hiBytes * 0.5 > loBytes { hiBytes *= 0.5 }
+            if loStuck >= 2 && !hiVirtual { hiBytes = (hiBytes * cap).squareRoot() }
         } else {
             loStuck = 0; hiStuck = 0
         }

@@ -304,7 +304,9 @@ final class VideoEncoder: ObservableObject {
             // SizeSearch decides which q values to try and when to stop (see
             // SizeSearch.swift). This loop runs the passes it asks for, in parallel,
             // keeps a copy of the best under-cap file, and reports progress.
-            var search = SizeSearch(cap: effectiveBytes, initialQ: initialQ,
+            // The cap is the real target: measured sizes are whole files, container
+            // included, so the overhead estimate must not be subtracted again here.
+            var search = SizeSearch(cap: targetBytes, initialQ: initialQ,
                                     sourceBytes: asset.bitrate * duration / 8.0,
                                     allowResolutionReduce: config.allowResolutionReduce,
                                     slots: hwSlots)
@@ -365,7 +367,7 @@ final class VideoEncoder: ObservableObject {
                             startDate:       roundStart,
                             passNumber:      passesBefore + slotIdx + 1,
                             totalPasses:     totalPassesShown,
-                            hardCap:         effectiveBytes
+                            hardCap:         targetBytes
                         )
                         // Only slot 0 drives the UI progress bar to avoid concurrent writes
                         let drivesUI = slotIdx == 0
@@ -399,7 +401,7 @@ final class VideoEncoder: ObservableObject {
 
                 for result in roundResults {
                     let pct = ((result.bytes / targetBytes) - 1.0) * 100
-                    EncoderSupport.log.info("  q=\(String(format:"%.3f",result.q)) → \(String(format:"%.2f",result.bytes/1_000_000)) MB (\(String(format:"%+.1f",pct))%) \(result.bytes > effectiveBytes ? "OVER" : "under")")
+                    EncoderSupport.log.info("  q=\(String(format:"%.3f",result.q)) → \(String(format:"%.2f",result.bytes/1_000_000)) MB (\(String(format:"%+.1f",pct))%) \(result.bytes > targetBytes ? "OVER" : "under")")
                 }
 
                 if let newBest = search.record(roundResults.map { (q: $0.q, bytes: $0.bytes) }),
@@ -436,6 +438,11 @@ final class VideoEncoder: ObservableObject {
             }
 
             // ── Copy best result to final destination ──────────────────────────
+            if search.best == nil, let smallest = search.smallest {
+                throw EncoderError.targetUnreachable(
+                    targetMB: config.targetFileSizeMB, smallestMB: smallest.bytes / 1_000_000,
+                    resolutionReduced: config.allowResolutionReduce)
+            }
             guard let srcURL = saved?.url, let bestAttempt = saved?.attempt, fm.fileExists(atPath: srcURL.path) else {
                 throw EncoderError.outputMissing
             }
@@ -691,6 +698,8 @@ nonisolated enum EncoderError: LocalizedError {
     case noVideoTrack, zeroDuration, exportSessionFailed, outputMissing
     case targetTooSmallForAudio(targetMB: Double, minimumMB: Double, durationSeconds: Double)
     case targetTooSmallForContainer(targetMB: Double, overheadMB: Double)
+    /// Every pass overshot, even at the lowest quality (and smallest allowed scale).
+    case targetUnreachable(targetMB: Double, smallestMB: Double, resolutionReduced: Bool)
 
     var errorDescription: String? {
         switch self {
@@ -713,6 +722,11 @@ nonisolated enum EncoderError: LocalizedError {
             return "Target size \(String(format:"%.1f",targetMB)) MB is smaller than the MP4 container " +
                    "overhead alone (\(String(format:"%.2f",overheadMB)) MB). " +
                    "The minimum viable target for this file is \(String(format:"%.1f",overheadMB * 2)) MB."
+        case .targetUnreachable(let targetMB, let smallestMB, let resolutionReduced):
+            let smallest = "The smallest Quash could make was \(String(format:"%.2f",smallestMB)) MB."
+            return "This video can't be made as small as \(String(format:"%.2f",targetMB)) MB. \(smallest) " +
+                   (resolutionReduced ? "Try a larger target."
+                                      : "Try a larger target, or turn on Reduce Resolution if Needed.")
         }
     }
 }

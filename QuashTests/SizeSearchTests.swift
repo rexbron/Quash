@@ -10,9 +10,16 @@ struct SimulatedEncoder: CustomStringConvertible {
     /// Growth rate (measured: hardware ≈ 2.9, software ≈ 1.6).
     let k: Double
     let cap: Double
+    /// Quality step (0 = continuous).
+    var step = 0.02
+
+    /// An encoder whose output equals the cap exactly at `qStar`.
+    static func fitting(at qStar: Double, k: Double, cap: Double = 1e6, step: Double = 0.02) -> Self {
+        SimulatedEncoder(ratio: exp(k * (0.5 - qStar)), k: k, cap: cap, step: step)
+    }
 
     func bytes(q: Double, scale: Double) -> Double {
-        let quantised = (q / 0.02).rounded() * 0.02
+        let quantised = step > 0 ? (q / step).rounded() * step : q
         return cap * ratio * exp(k * (quantised - 0.5)) * scale * scale
     }
 
@@ -44,27 +51,31 @@ func runSearch(_ search: SizeSearch, size: (Double, Double) -> Double) -> Search
 @Suite("Size search")
 struct SizeSearchTests {
 
-    /// Replays a real hardware encode from the log: first probe overshoots by 36%,
-    /// regula falsi lands at +4.4%, then at −1.1% (a hit).
-    @Test("Replays a logged hardware encode")
-    func replayRealLog() {
+    /// A real hardware encode from the log: q 0.616 → +35.9%, 0.476 → +4.4%,
+    /// 0.457 → −1.1% of the target. The search used to take exactly that path. It now
+    /// probes the lowest quality after the first overshoot, so it visits q values the
+    /// log doesn't cover: the curve is log-linear through the logged points and
+    /// extrapolated below them.
+    @Test("Hits the band on a curve fitted to a logged hardware encode")
+    func replayRealLog() throws {
         let target = 800_000.0 / 1.359
-        let cap = target - 5_581
-        let measured: [Double: Double] = [0.616: target * 1.359, 0.476: target * 1.044, 0.457: target * 0.989]
-
-        let run = runSearch(SizeSearch(cap: cap, initialQ: 0.616, sourceBytes: 0,
-                                       allowResolutionReduce: false, slots: 1)) { q, _ in
-            // Look up the nearest logged q; the log rounds to three decimals.
-            measured.min { abs($0.key - q) < abs($1.key - q) }!.value
+        let points: [(q: Double, bytes: Double)] = [(0.457, target * 0.989), (0.476, target * 1.044),
+                                                    (0.616, target * 1.359)]
+        func size(_ q: Double) -> Double {
+            let i = q < points[1].q ? 0 : 1          // segment (extrapolated past the ends)
+            let (a, b) = (points[i], points[i + 1])
+            let k = log(b.bytes / a.bytes) / (b.q - a.q)
+            return a.bytes * exp(k * (q - a.q))
         }
 
-        let qs = run.rounds.flatMap { $0 }
-        #expect(qs.count == 3)
-        for (got, want) in zip(qs, [0.616, 0.476, 0.457]) {
-            #expect(abs(got - want) < 0.0005, "probed \(got), log shows \(want)")
-        }
+        let run = runSearch(SizeSearch(cap: target, initialQ: 0.616, sourceBytes: 0,
+                                       allowResolutionReduce: false, slots: 1)) { q, _ in size(q) }
+
+        #expect(run.rounds.first == [0.616])
         #expect(run.reason == .hit)
-        #expect(run.search.best?.bytes == target * 0.989)
+        #expect(run.search.passCount <= 5, "\(run.rounds)")
+        let best = try #require(run.search.best)
+        #expect(best.bytes <= target && best.bytes >= 0.9 * target)
     }
 
     @Test("First probe uses initialQ, clamped to the probe range")
@@ -137,6 +148,68 @@ struct SizeSearchTests {
                 #expect(q >= SizeSearch.minQ && q <= 1.0, "probe out of range \(q): \(label)")
             }
         }
+    }
+
+    /// The smallest file the encoder can make: lowest quality at the lowest scale allowed.
+    static func reachable(_ sim: SimulatedEncoder, allowResolutionReduce: Bool) -> Bool {
+        sim.bytes(q: SizeSearch.minQ, scale: allowResolutionReduce ? 0.125 : 1.0) <= sim.cap
+    }
+
+    @Test("Delivers a result whenever the target is reachable", arguments: [false, true])
+    func deliversWhenReachable(allowResolutionReduce: Bool) {
+        for (sim, initialQ, slots, run) in Self.allRuns(allowResolutionReduce: allowResolutionReduce)
+        where Self.reachable(sim, allowResolutionReduce: allowResolutionReduce) {
+            #expect(run.search.best != nil,
+                    "no output (\(String(describing: run.reason)), \(run.search.passCount) passes): \(sim), initialQ \(initialQ), slots \(slots)")
+        }
+    }
+
+    @Test("Reports .unreachable when even the smallest encode overshoots", arguments: [false, true])
+    func reportsUnreachable(allowResolutionReduce: Bool) {
+        for (sim, initialQ, slots, run) in Self.allRuns(allowResolutionReduce: allowResolutionReduce)
+        where !Self.reachable(sim, allowResolutionReduce: allowResolutionReduce) {
+            let label = "\(sim), initialQ \(initialQ), slots \(slots)"
+            #expect(run.search.best == nil, "\(label)")
+            #expect(run.reason == .unreachable, "got \(String(describing: run.reason)): \(label)")
+            #expect(run.search.smallest != nil, "\(label)")
+        }
+    }
+
+    @Test("Drops all the way to ⅛ scale when that's the only way to fit")
+    func reachesEighthScale() {
+        let sim = SimulatedEncoder(ratio: 100, k: 2.9, cap: 1e6)    // fits only at ⅛
+        let run = runSearch(SizeSearch(cap: sim.cap, initialQ: 0.5, sourceBytes: sim.bytes(q: 1, scale: 1),
+                                       allowResolutionReduce: true, slots: 1)) { sim.bytes(q: $0, scale: $1) }
+        #expect(run.search.best?.scale == 0.125)
+    }
+
+    /// The 1-byte lo seed used to make regula falsi creep down from above, one tiny
+    /// step per pass, and run out of passes before reaching a target near q = 0.10.
+    @Test("Finds targets that only fit near the lowest quality",
+          arguments: [0.11, 0.12, 0.15], [1.3, 1.6, 2.9])
+    func lowQualityTargets(qStar: Double, k: Double) {
+        for step in [0.0, 0.02] { for initialQ in [0.30, 0.37, 0.5] {
+            let sim = SimulatedEncoder.fitting(at: qStar, k: k, step: step)
+            let run = runSearch(SizeSearch(cap: sim.cap, initialQ: initialQ, sourceBytes: sim.bytes(q: 1, scale: 1),
+                                           allowResolutionReduce: false, slots: 1)) { sim.bytes(q: $0, scale: $1) }
+            let label = "step \(step), initialQ \(initialQ): \(run.search.passCount) passes, \(String(describing: run.reason))"
+            #expect(run.search.best != nil, "no output: \(label)")
+            #expect(run.search.passCount <= 8, "\(label)")
+        }}
+    }
+
+    /// Single-engine Macs pay for every pass in sequence, so the search must be quick
+    /// when the target fits at full resolution.
+    @Test("Single-slot searches converge quickly at full resolution")
+    func singleSlotEfficiency() {
+        var passes: [Int] = []
+        for (sim, _, slots, run) in Self.allRuns(allowResolutionReduce: false)
+        where slots == 1 && Self.reachable(sim, allowResolutionReduce: false) {
+            passes.append(run.search.passCount)
+            #expect(run.search.passCount <= 10, "\(run.search.passCount) passes: \(sim)")
+        }
+        let mean = Double(passes.reduce(0, +)) / Double(passes.count)
+        #expect(mean <= 4.0, "mean \(mean) passes")
     }
 
     @Test("A hit is reported only for a result in the band")

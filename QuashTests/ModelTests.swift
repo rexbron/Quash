@@ -49,4 +49,13 @@ struct EncoderErrorTests {
         let message = try #require(error.errorDescription)
         #expect(message.contains("0.02 MB"))
     }
+
+    @Test("Unreachable-target error gives the smallest size and suggests a fix")
+    func unreachableMessage() throws {
+        let off = try #require(EncoderError.targetUnreachable(targetMB: 1, smallestMB: 1.5, resolutionReduced: false).errorDescription)
+        #expect(off.contains("1.50 MB"))
+        #expect(off.contains("Reduce Resolution"))
+        let on = try #require(EncoderError.targetUnreachable(targetMB: 1, smallestMB: 1.5, resolutionReduced: true).errorDescription)
+        #expect(!on.contains("Reduce Resolution"))
+    }
 }

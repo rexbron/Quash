@@ -77,6 +77,23 @@ final class EncoderIntegrationTests {
         #expect(message.contains("container overhead"))
     }
 
+    /// The test clip is noise, so even the lowest quality is far bigger than 20 KB.
+    /// This used to fail with the misleading "check disk space" error.
+    @Test("An unreachable target reports the smallest size achieved")
+    func targetUnreachable() async throws {
+        let output = dir.file("out.mp4")
+        let encoder = VideoEncoder()
+        encoder.encode(config: EncodingConfig(targetFileSizeMB: 0.02, inputURL: source, outputURL: output))
+        let result = try await encoder.waitForResult()
+
+        guard case .failure(let message) = result else {
+            Issue.record("Expected failure, got \(result)")
+            return
+        }
+        #expect(message.contains("can't be made as small"), "\(message)")
+        #expect(!FileManager.default.fileExists(atPath: output.path))
+    }
+
     /// cancel() must only raise the flag; the encoder reports its own final state
     /// (BatchQueue relies on this to keep sandbox access until the save is done).
     @Test("Cancel lets the encoder report its own final result")
