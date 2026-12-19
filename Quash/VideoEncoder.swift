@@ -299,55 +299,19 @@ final class VideoEncoder: ObservableObject {
             publishState(.encoding)
             let startDate = Date()
 
-            // ── Round loop — parallel N-sample Regula Falsi ───────────────────
+            // ── Search loop ───────────────────────────────────────────────────
             //
-            // Each round dispatches hwSlots encode passes in parallel, probing q
-            // values spread evenly across the current bracket [loQ, hiQ].
-            // After each round the bracket is tightened from all results:
-            //   new loQ = highest-q undershoot  (tightest lo side)
-            //   new hiQ = lowest-q  overshoot   (tightest hi side)
-            //
-            // With hwSlots == 1, classic Regula Falsi interpolation picks the
-            // single probe point.
-            //
-            // Illinois modification: when all results in a round land on one side
-            // (stagnation), halve the opposite side's size estimate.
-            //
-            // Phase progression: resScale 1.0 → 0.5 → 0.25 → 0.125.
-            // Each phase resets the bracket; maxRoundsPerPhase rounds per phase.
+            // SizeSearch decides which q values to try and when to stop (see
+            // SizeSearch.swift). This loop runs the passes it asks for, in parallel,
+            // keeps a copy of the best under-cap file, and reports progress.
+            var search = SizeSearch(cap: effectiveBytes, initialQ: initialQ,
+                                    sourceBytes: asset.bitrate * duration / 8.0,
+                                    allowResolutionReduce: config.allowResolutionReduce,
+                                    slots: hwSlots)
+            let totalPassesShown = 6 * SizeSearch.maxPhases * hwSlots
 
-            let maxRoundsPerPhase = 6
-            let maxPhases         = 4
-            let maxTotalPasses    = 16
-            let totalPassesShown  = maxRoundsPerPhase * maxPhases * hwSlots
-            let hardCap           = effectiveBytes
-            let softFloor         = effectiveBytes * 0.90   // accept if within 10% of target
-
-            var currentQ          = initialQ
-            var currentResScale   = 1.0
-            var totalPassCount    = 0
-            var roundInPhase      = 0
-            var phaseNumber       = 1
-
-            // Result closest to hardCap in the most recent round (0 = no rounds yet).
-            var closestBytes:          Double = 0
-            var prevRoundClosestBytes: Double = 0
-
-            let sourceSizeEstimate = max(hardCap * 3.0, asset.bitrate * duration / 8.0)
-
-            var bracketLoQ = 0.10;  var bracketLoSize = 1.0
-            var bracketHiQ = 1.0;   var bracketHiSize = sourceSizeEstimate
-            var loStuckCount = 0;   var hiStuckCount  = 0
-
-            // bracketHiVirtual stays true until a real overshoot measurement replaces the
-            // pre-seeded virtual hi=(1.0, sourceSizeEstimate). It gates Illinois on the hi
-            // side, log-space interpolation, resolution drops, and the source-smaller exit.
-            var bracketHiVirtual       = true
-            var lastRoundAllUndershoot = false
-
-            var bestUndershootURL:   URL?   = nil
-            var bestUndershootBytes: Double = 0
-            var bestUndershootScale: Double = 1.0
+            // The best result whose file was saved successfully.
+            var saved: (url: URL, attempt: SizeSearch.Attempt)? = nil
 
             struct PassResult: Sendable {
                 let q:       Double
@@ -355,128 +319,33 @@ final class VideoEncoder: ObservableObject {
                 let workURL: URL
             }
 
-            outerLoop: while !cancelFlag.cancelled {
-
-                // ── Pre-round gate ─────────────────────────────────────────────
-                let lastWasOvershoot = closestBytes > hardCap
-
-                var droppedResolution = false
-                while config.allowResolutionReduce && phaseNumber < maxPhases {
-                    let phaseExhausted = roundInPhase >= maxRoundsPerPhase && lastWasOvershoot
-                    let resFloor = max(0.10, 0.30 * currentResScale)
-                    let atFloor  = currentQ <= resFloor && lastWasOvershoot
-                    // Only drop resolution at the quality floor, or when the phase is exhausted
-                    // and no real overshoot has been measured. A real hi measurement proves the
-                    // target IS reachable here — dropping would discard a valid bracket.
-                    guard atFloor || (phaseExhausted && bracketHiVirtual) else { break }
-
-                    let qBefore = currentQ
-                    currentResScale *= 0.5
-                    phaseNumber     += 1
-                    roundInPhase     = 0
-                    bracketLoQ = 0.10; bracketLoSize = 1.0
-                    let scaledEst = sourceSizeEstimate * currentResScale * currentResScale
-                    bracketHiQ = 1.0; bracketHiSize = max(hardCap * 3.0, scaledEst)
-                    loStuckCount = 0; hiStuckCount = 0
-                    prevRoundClosestBytes = 0
-                    bracketHiVirtual = true       // new phase → hi bracket is virtual again
-                    lastRoundAllUndershoot = false
-
-                    let refBytes      = closestBytes > 0 ? closestBytes : effectiveBytes * 3
-                    let impliedTarget = effectiveBytes / 0.25
-                    currentQ          = min(0.95, max(0.31, qBefore * pow(impliedTarget / refBytes, 0.5)))
-
-                    let (newW, newH) = VideoEncoder.encodeDimensions(naturalSize, scale: currentResScale)
-                    EncoderSupport.log.info("Pre-round gate: \(atFloor ? "q at floor" : "phase exhausted") → \(newW)×\(newH) scale=\(String(format:"%.3f",currentResScale)) q \(String(format:"%.3f",qBefore)) → \(String(format:"%.3f",currentQ))")
-                    droppedResolution = true
+            searchLoop: while !cancelFlag.cancelled {
+                let candidates: [Double], scale: Double
+                switch search.nextStep() {
+                case .finished(let reason):
+                    EncoderSupport.log.info("Search finished (\(String(describing: reason))) after \(search.passCount) passes — best \(String(format:"%.2f",(saved?.attempt.bytes ?? 0)/1_000_000)) MB")
+                    break searchLoop
+                case .encode(let qualities, let s):
+                    candidates = qualities; scale = s
                 }
 
-                if !droppedResolution {
-                    let bracketWidth = bracketHiQ - bracketLoQ
-                    let stalledAtTop = currentQ >= 0.95 && totalPassCount > hwSlots
-                                    && abs(closestBytes - prevRoundClosestBytes) < 50_000
+                let (encW, encH) = VideoEncoder.encodeDimensions(naturalSize, scale: scale)
+                EncoderSupport.log.info("━━ Round \(search.round) [\(encW)×\(encH) slots=\(hwSlots)] q=[\(candidates.map { String(format:"%.3f",$0) }.joined(separator:","))]")
 
-                    // Phase exhaustion only exits while hi is virtual — with a real hi
-                    // measurement RF keeps converging until bracket/pass-cap stop it.
-                    if bracketHiVirtual && roundInPhase >= maxRoundsPerPhase && lastWasOvershoot { break outerLoop }
-                    if stalledAtTop {
-                        EncoderSupport.log.info("Pre-round gate: q at ceiling and stalled — source is smaller than target, accepting \(String(format:"%.2f",closestBytes/1_000_000)) MB")
-                        break outerLoop
-                    }
-                    // Source is smaller than target: hi never measured, last round all
-                    // undershoots, and lo already near q=1.0 — no q can fill the target.
-                    if bracketHiVirtual && lastRoundAllUndershoot && bracketLoQ >= 0.90 {
-                        EncoderSupport.log.info("Pre-round gate: source is smaller than target (best \(String(format:"%.2f",bestUndershootBytes/1_000_000)) MB at q=\(String(format:"%.3f",bracketLoQ))) — accepting")
-                        break outerLoop
-                    }
-                    if bracketWidth < 0.008 && totalPassCount > 0 {
-                        EncoderSupport.log.info("Pre-round gate: bracket converged (width \(String(format:"%.4f",bracketWidth))) — accepting best undershoot \(String(format:"%.2f",bestUndershootBytes/1_000_000)) MB")
-                        break outerLoop
-                    }
-                    if totalPassCount >= maxTotalPasses {
-                        EncoderSupport.log.info("Pre-round gate: hard pass cap (\(totalPassCount)) — accepting best result")
-                        break outerLoop
-                    }
-                }
-
-                roundInPhase += 1
-
-                // ── Generate candidate q values ───────────────────────────────
-                let loQ = bracketLoQ, hiQ = bracketHiQ
-                let candidates: [Double]
-                if totalPassCount == 0 {
-                    // First probe of the entire encode: use initialQ (from the compression
-                    // ratio), not RF. RF against the virtual hi seed drags this far too low.
-                    candidates = [min(0.95, max(0.10, initialQ))]
-                } else if hwSlots == 1 {
-                    if bracketHiVirtual && loStuckCount >= 2 {
-                        // RF keeps interpolating low against the unrealistically large virtual
-                        // hi estimate. Bisect toward q=1.0 to force a real hi measurement.
-                        let bisect = (loQ + 1.0) / 2.0
-                        let margin = max(0.001, (1.0 - loQ) * 0.05)
-                        candidates = [min(0.95, max(loQ + margin, bisect))]
-                        EncoderSupport.log.info("  bracket hi virtual + stalled — bisecting to q=\(String(format:"%.3f",candidates[0]))")
-                    } else if bracketHiSize > bracketLoSize {
-                        // HEVC q→size is roughly exponential, so with two real endpoints
-                        // interpolate in log-size space (linear undershoots a convex curve).
-                        // The 1-byte lo seed would collapse log-space t to 1, so skip it then.
-                        let t: Double
-                        if !bracketHiVirtual && bracketLoSize > hardCap * 0.01 {
-                            t = (log(hardCap) - log(bracketLoSize)) / (log(bracketHiSize) - log(bracketLoSize))
-                        } else {
-                            t = (hardCap - bracketLoSize) / (bracketHiSize - bracketLoSize)
-                        }
-                        let interp = loQ + t * (hiQ - loQ)
-                        let margin = max(0.001, (hiQ - loQ) * 0.05)
-                        candidates = [min(hiQ - margin, max(loQ + margin, interp))]
-                    } else {
-                        let ratio = effectiveBytes / max(1.0, closestBytes > 0 ? closestBytes : effectiveBytes * 2.0)
-                        candidates = [min(0.95, max(0.10, currentQ * ratio))]
-                    }
-                } else {
-                    // N > 1: divide the bracket into N+1 segments and probe each division,
-                    // so one round collapses the bracket to ≤ 1/(N+1) of its width.
-                    let step = (hiQ - loQ) / Double(hwSlots + 1)
-                    candidates = (1...hwSlots).map { loQ + step * Double($0) }
-                }
-
-                let (encW, encH) = VideoEncoder.encodeDimensions(naturalSize, scale: currentResScale)
-
-                EncoderSupport.log.info("━━ Round \(roundInPhase) [phase \(phaseNumber)/\(maxPhases) slots=\(hwSlots)] q=[\(candidates.map { String(format:"%.3f",$0) }.joined(separator:","))] bracket=[\(String(format:"%.3f",loQ)),\(String(format:"%.3f",hiQ))]")
-
+                let passesBefore = search.passCount
                 publishProgress(EncodingProgress(
                     totalFrames: totalFrames,
                     elapsedSeconds: Date().timeIntervalSince(startDate),
                     isHardwareAccelerated: hwAvailable,
-                    passNumber: totalPassCount + 1,
+                    passNumber: passesBefore + 1,
                     totalPasses: totalPassesShown,
-                    resolutionScale: currentResScale,
+                    resolutionScale: scale,
                     currentQ: candidates[0],
                     audioBitrate: Int(fixedAudioBps / 1000),
                     encodeWidth: encW, encodeHeight: encH
                 ))
 
-                // ── Run N passes in parallel ───────────────────────────────────
+                // ── Run the round's passes in parallel ─────────────────────────
                 let roundStart = Date()
                 let roundResults = try await withThrowingTaskGroup(of: PassResult.self) { group in
                     for (slotIdx, q) in candidates.enumerated() {
@@ -487,16 +356,16 @@ final class VideoEncoder: ObservableObject {
                             audioBps:        fixedAudioBps,
                             width:           encW,
                             height:          encH,
-                            resolutionScale: currentResScale,
+                            resolutionScale: scale,
                             fpsInt:          fpsInt,
                             totalFrames:     totalFrames,
                             encoder:         config.encoder,
                             hwAvail:         hwAvailable,
                             cancelFlag:      cancelFlag,
                             startDate:       roundStart,
-                            passNumber:      totalPassCount + slotIdx + 1,
+                            passNumber:      passesBefore + slotIdx + 1,
                             totalPasses:     totalPassesShown,
-                            hardCap:         hardCap
+                            hardCap:         effectiveBytes
                         )
                         // Only slot 0 drives the UI progress bar to avoid concurrent writes
                         let drivesUI = slotIdx == 0
@@ -525,85 +394,34 @@ final class VideoEncoder: ObservableObject {
                     return results.sorted { $0.q < $1.q }
                 }
 
-                totalPassCount += candidates.count
-                if cancelFlag.cancelled { break outerLoop }
-
-                // ── Process round results ──────────────────────────────────────
-                var roundNewLo: PassResult? = nil   // highest-q undershoot
-                var roundNewHi: PassResult? = nil   // lowest-q overshoot
+                // A cancelled round's sizes are partial, so they aren't recorded.
+                if cancelFlag.cancelled { break searchLoop }
 
                 for result in roundResults {
-                    let isOvershoot = result.bytes > hardCap
                     let pct = ((result.bytes / targetBytes) - 1.0) * 100
-                    EncoderSupport.log.info("  q=\(String(format:"%.3f",result.q)) → \(String(format:"%.2f",result.bytes/1_000_000)) MB (\(String(format:"%+.1f",pct))%) \(isOvershoot ? "OVER" : "under")")
+                    EncoderSupport.log.info("  q=\(String(format:"%.3f",result.q)) → \(String(format:"%.2f",result.bytes/1_000_000)) MB (\(String(format:"%+.1f",pct))%) \(result.bytes > effectiveBytes ? "OVER" : "under")")
+                }
 
-                    if isOvershoot {
-                        if roundNewHi == nil { roundNewHi = result }   // results are sorted by q
-                    } else {
-                        roundNewLo = result
-                        if result.bytes > bestUndershootBytes {
-                            let tmpURL = AppDelegate.tmpBestURL(id: encodeID)
-                            do {
-                                try EncoderSupport.copyFile(from: result.workURL, to: tmpURL)
-                                bestUndershootURL   = tmpURL
-                                bestUndershootBytes = result.bytes
-                                bestUndershootScale = currentResScale
-                                EncoderSupport.log.info("  → saved best undershoot: \(String(format:"%.2f",result.bytes/1_000_000)) MB")
-                            } catch {
-                                EncoderSupport.log.error("  → failed to save best undershoot: \(error.localizedDescription)")
-                            }
-                        }
+                if let newBest = search.record(roundResults.map { (q: $0.q, bytes: $0.bytes) }),
+                   let file = roundResults.first(where: { $0.q == newBest.q }) {
+                    let tmpURL = AppDelegate.tmpBestURL(id: encodeID)
+                    do {
+                        try EncoderSupport.copyFile(from: file.workURL, to: tmpURL)
+                        saved = (tmpURL, newBest)
+                        EncoderSupport.log.info("  → saved best undershoot: \(String(format:"%.2f",newBest.bytes/1_000_000)) MB")
+                    } catch {
+                        EncoderSupport.log.error("  → failed to save best undershoot: \(error.localizedDescription)")
                     }
-                    try? fm.removeItem(at: result.workURL)
                 }
-
-                // Tighten bracket from round results
-                if let lo = roundNewLo { bracketLoQ = lo.q; bracketLoSize = lo.bytes }
-                if let hi = roundNewHi {
-                    bracketHiQ = hi.q; bracketHiSize = hi.bytes
-                    bracketHiVirtual = false   // a real overshoot measurement replaced the seed
-                }
-
-                // Illinois modification: stagnation on one side → halve the other's estimate.
-                // Hi side is only halved when it's a real measurement; halving the virtual seed
-                // causes wild overshoots (bisection in candidate generation handles that case).
-                let allOvershoot  = roundNewLo == nil
-                let allUndershoot = roundNewHi == nil
-                if allOvershoot {
-                    hiStuckCount += 1; loStuckCount = 0
-                    if hiStuckCount >= 2 && bracketLoSize * 0.5 < bracketHiSize {
-                        bracketLoSize *= 0.5
-                    }
-                } else if allUndershoot {
-                    loStuckCount += 1; hiStuckCount = 0
-                    if loStuckCount >= 2 && !bracketHiVirtual && bracketHiSize * 0.5 > bracketLoSize {
-                        bracketHiSize *= 0.5
-                    }
-                } else {
-                    loStuckCount = 0; hiStuckCount = 0
-                }
-                lastRoundAllUndershoot = allUndershoot
-
-                // Update tracking for next pre-round gate
-                prevRoundClosestBytes = closestBytes
-                if let closest = roundResults.min(by: { abs($0.bytes - hardCap) < abs($1.bytes - hardCap) }) {
-                    closestBytes = closest.bytes
-                    currentQ     = closest.q
-                }
-
-                // ── Success check ──────────────────────────────────────────────
-                if let hit = roundResults.first(where: { $0.bytes >= softFloor && $0.bytes <= hardCap }) {
-                    EncoderSupport.log.info("✓ Within budget — q=\(String(format:"%.3f",hit.q)) \(String(format:"%.2f",hit.bytes/1_000_000)) MB")
-                    break outerLoop
-                }
+                for result in roundResults { try? fm.removeItem(at: result.workURL) }
             }
 
             // ── Post-loop: handle cancel ───────────────────────────────────────
             if cancelFlag.cancelled {
                 for slot in 0..<hwSlots { try? fm.removeItem(at: workURL(slot: slot)) }
                 var result = EncodingResult.cancelled
-                if let tmp = bestUndershootURL {
-                    let savedMB = bestUndershootBytes / 1_000_000
+                if let tmp = saved?.url, let savedBytes = saved?.attempt.bytes {
+                    let savedMB = savedBytes / 1_000_000
                     do {
                         try EncoderSupport.copyFile(from: tmp, to: config.outputURL)
                         EncoderSupport.log.info("Cancel: saved best undershoot \(String(format:"%.2f",savedMB)) MB → \(config.outputURL.lastPathComponent)")
@@ -618,7 +436,7 @@ final class VideoEncoder: ObservableObject {
             }
 
             // ── Copy best result to final destination ──────────────────────────
-            guard let srcURL = bestUndershootURL, fm.fileExists(atPath: srcURL.path) else {
+            guard let srcURL = saved?.url, let bestAttempt = saved?.attempt, fm.fileExists(atPath: srcURL.path) else {
                 throw EncoderError.outputMissing
             }
 
@@ -642,7 +460,7 @@ final class VideoEncoder: ObservableObject {
             }
             publishState(.done(.success(outputURL: config.outputURL,
                                         finalSizeMB: finalOnDisk, duration: wallTime,
-                                        resolutionScale: bestUndershootScale)))
+                                        resolutionScale: bestAttempt.scale)))
         } catch {
             EncoderSupport.log.error("Encode failed: \(error.localizedDescription)")
             publishState(.done(.failure(error.localizedDescription)))

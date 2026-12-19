@@ -45,9 +45,10 @@ xcodebuild -project Quash.xcodeproj -scheme QuashAction -configuration Debug bui
 - `ModelTests`: `EncodingProgress` formatting, `EncoderError` messages.
 - `EncoderSupportTests`: `fileSize` and `copyFile`, including that it clones on APFS (progress reported once, at 1.0).
 - `AppAndQueueTests`: `quash://` parsing and `BatchQueue` bookkeeping.
+- `SizeSearchTests`: the size search against simulated encoders (exponential q→size, quantised to 0.02 steps). Includes a replay of a real logged encode, and safety/termination properties over a grid of curves, initial q values and slot counts.
 - `EncoderIntegrationTests` (tag `integration`, serialized): real encodes of a generated 3-second clip (`TestMedia.makeClip`). They check that the output is HEVC and under the target with the hardware encoder required and with software forced, the too-small-target error, and the cancellation contract. The hardware test is skipped on Macs without a hardware HEVC encoder. They take a few seconds and use the hardware encoder.
 
-The convergence loop itself (`encodeBody`) is only covered end to end. Pulling candidate selection and bracket updates into pure functions would allow direct unit tests.
+When you change the search, add or extend a `SizeSearchTests` case first; they run in milliseconds.
 
 `QuashUITests` holds Xcode's UI-test templates and isn't in the `Quash` scheme's test action.
 
@@ -83,7 +84,7 @@ All internal file copies go through `EncoderSupport.copyFile`. It tries an APFS 
 
 **Single lever.** The encoder uses `kVTCompressionPropertyKey_Quality` (VBR `q ∈ [0,1]`) only. `AverageBitRate` was deliberately removed because Apple's HW HEVC encoder treats it as a hard ceiling that overrides Quality, breaking monotonicity of the q→size mapping. **Don't add it back as a "hint".**
 
-**Convergence loop.** A round-based Regula Falsi loop hunts for the q that produces a file ≤ `hardCap` and ≥ `softFloor` (90% of effective). Each round dispatches `hwSlots` parallel passes via `withThrowingTaskGroup`; the bracket `[bracketLoQ, bracketHiQ]` is tightened from observed sizes. Phase progression drops resolution `1.0 → 0.5 → 0.25 → 0.125` only when `allowResolutionReduce` is on **and** the target is provably unreachable at the current resolution.
+**Convergence loop.** The decisions live in `SizeSearch` (`SizeSearch.swift`), a pure value type with no I/O: `nextStep()` returns `.encode(qualities:scale:)` or `.finished(reason)`, and `record(_:)` takes the measured sizes and returns a new best if there is one. `encodeBody` only runs the passes it asks for, saves the best file, and reports progress. A round-based Regula Falsi loop hunts for the q that produces a file ≤ `hardCap` and ≥ `softFloor` (90% of effective). Each round dispatches `hwSlots` parallel passes via `withThrowingTaskGroup`; the bracket `[bracketLoQ, bracketHiQ]` is tightened from observed sizes. Phase progression drops resolution `1.0 → 0.5 → 0.25 → 0.125` only when `allowResolutionReduce` is on **and** the target is provably unreachable at the current resolution.
 
 Key invariants — break these and convergence regresses:
 - Pass 1 of a fresh encode uses `initialQ` (computed from compression ratio), not the RF formula. RF anchored against the virtual hi-bracket (`sourceSizeEstimate`) drags the first probe far too low.
