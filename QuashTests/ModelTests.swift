@@ -50,6 +50,14 @@ struct EncoderErrorTests {
         #expect(message.contains("0.02 MB"))
     }
 
+    @Test("Over-target error gives both sizes and asks for a report")
+    func overTargetMessage() throws {
+        let message = try #require(EncoderError.outputOverTarget(targetMB: 1, actualMB: 11.69).errorDescription)
+        #expect(message.contains("11.69 MB"))
+        #expect(message.contains("1.00 MB"))
+        #expect(message.contains("report"))
+    }
+
     @Test("Unreachable-target error gives the smallest size and suggests a fix")
     func unreachableMessage() throws {
         let off = try #require(EncoderError.targetUnreachable(targetMB: 1, smallestMB: 1.5, resolutionReduced: false).errorDescription)

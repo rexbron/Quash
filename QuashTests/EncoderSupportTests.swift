@@ -14,6 +14,23 @@ struct EncoderSupportTests {
         #expect(EncoderSupport.fileSize(dir.file("missing.bin")) == nil)
     }
 
+    /// The encoder polls a growing work file through one URL, then measures it when
+    /// the pass ends. A cached size made every pass look tiny, so the search accepted
+    /// an 11.69 MB file for a 1 MB target.
+    @Test("fileSize sees a file grow when asked through the same URL")
+    func fileSizeIsNotCached() throws {
+        let dir = try TemporaryDirectory()
+        let url = dir.file("growing.bin")
+        try Data(count: 1_000).write(to: url)
+        #expect(EncoderSupport.fileSize(url) == 1_000)
+
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(count: 49_000))
+        try handle.close()
+        #expect(EncoderSupport.fileSize(url) == 50_000)
+    }
+
     @Test("copyFile copies contents and replaces an existing destination")
     func copyReplaces() throws {
         let dir = try TemporaryDirectory()

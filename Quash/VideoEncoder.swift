@@ -462,8 +462,11 @@ final class VideoEncoder: ObservableObject {
             let finalOnDisk = Double(EncoderSupport.fileSize(config.outputURL) ?? 0) / 1_000_000
             let wallTime    = Date().timeIntervalSince(startDate)
             EncoderSupport.log.info("━━━ Done — on-disk: \(String(format:"%.2f",finalOnDisk)) MB in \(String(format:"%.1f",wallTime))s (target: \(String(format:"%.2f",config.targetFileSizeMB)) MB)")
-            if finalOnDisk > config.targetFileSizeMB {
-                EncoderSupport.log.warning("⚠️ \(String(format:"%.2f",finalOnDisk)) MB exceeds target \(String(format:"%.2f",config.targetFileSizeMB)) MB")
+            // Never deliver a file over the target, whatever went wrong upstream.
+            if finalOnDisk * 1_000_000 > targetBytes {
+                EncoderSupport.log.error("Output \(String(format:"%.2f",finalOnDisk)) MB exceeds target \(String(format:"%.2f",config.targetFileSizeMB)) MB — not saved")
+                try? fm.removeItem(at: config.outputURL)
+                throw EncoderError.outputOverTarget(targetMB: config.targetFileSizeMB, actualMB: finalOnDisk)
             }
             publishState(.done(.success(outputURL: config.outputURL,
                                         finalSizeMB: finalOnDisk, duration: wallTime,
@@ -700,6 +703,8 @@ nonisolated enum EncoderError: LocalizedError {
     case targetTooSmallForContainer(targetMB: Double, overheadMB: Double)
     /// Every pass overshot, even at the lowest quality (and smallest allowed scale).
     case targetUnreachable(targetMB: Double, smallestMB: Double, resolutionReduced: Bool)
+    /// The finished file was over the target (a bug); it was deleted rather than delivered.
+    case outputOverTarget(targetMB: Double, actualMB: Double)
 
     var errorDescription: String? {
         switch self {
@@ -722,6 +727,9 @@ nonisolated enum EncoderError: LocalizedError {
             return "Target size \(String(format:"%.1f",targetMB)) MB is smaller than the MP4 container " +
                    "overhead alone (\(String(format:"%.2f",overheadMB)) MB). " +
                    "The minimum viable target for this file is \(String(format:"%.1f",overheadMB * 2)) MB."
+        case .outputOverTarget(let targetMB, let actualMB):
+            return "Quash made a \(String(format:"%.2f",actualMB)) MB file, over the \(String(format:"%.2f",targetMB)) MB target, " +
+                   "so it wasn't saved. This is a bug — please report it with the log (Window → Show Log)."
         case .targetUnreachable(let targetMB, let smallestMB, let resolutionReduced):
             let smallest = "The smallest Quash could make was \(String(format:"%.2f",smallestMB)) MB."
             return "This video can't be made as small as \(String(format:"%.2f",targetMB)) MB. \(smallest) " +

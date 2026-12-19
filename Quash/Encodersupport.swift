@@ -66,8 +66,12 @@ enum EncoderSupport {
 
     // MARK: Files
 
+    ///
+    /// Reads the file system every time. Don't use `URL.resourceValues` here: it caches
+    /// values on the URL, so polling a growing file (the encoder's early-abort check)
+    /// and measuring it later through the same URL returns the stale, smaller size.
     nonisolated static func fileSize(_ url: URL) -> Int64? {
-        (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value
     }
 
     /// Copies `src` to `dst`, replacing any existing file.

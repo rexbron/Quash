@@ -63,6 +63,30 @@ final class EncoderIntegrationTests {
         #expect(abs(duration - 3.0) < 0.2)
     }
 
+    /// Long enough (240 frames) for the every-100-frames early-abort check to read the
+    /// work file mid-pass. That read used to leave a stale cached size behind, so the
+    /// pass was mis-measured and the output overshot the target.
+    @Test("A clip long enough for the early-abort check still lands under the target")
+    func longerClipHitsTarget() async throws {
+        let longSource = dir.file("long.mov")
+        try await TestMedia.makeClip(at: longSource, seconds: 8)
+        let sourceBytes = try #require(EncoderSupport.fileSize(longSource))
+        let targetMB = Double(sourceBytes) * 0.3 / 1_000_000
+        let output = dir.file("long_out.mp4")
+
+        let encoder = VideoEncoder()
+        encoder.encode(config: EncodingConfig(targetFileSizeMB: targetMB, inputURL: longSource, outputURL: output))
+        let result = try await encoder.waitForResult()
+
+        guard case .success(_, let sizeMB, _, _) = result else {
+            Issue.record("Expected success, got \(result)")
+            return
+        }
+        let onDisk = Double(try #require(EncoderSupport.fileSize(output)))
+        #expect(onDisk <= targetMB * 1_000_000, "on disk \(onDisk) B, target \(targetMB) MB")
+        #expect(abs(sizeMB - onDisk / 1_000_000) < 0.001)
+    }
+
     @Test("A target smaller than the container overhead fails with a clear error")
     func targetTooSmall() async throws {
         let encoder = VideoEncoder()

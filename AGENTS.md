@@ -72,6 +72,10 @@ When you change the search, add or extend a `SizeSearchTests` case first; they r
 
 `ActionViewController.swift` is still the Xcode template (handles text, not files) and is **not functional**. The intended contract: the extension launches `quash://open?url=…`, and `AppState.handleIncomingURL` parses it. Wiring the logic from `ActionRequestHandler.swift` into this target is open work.
 
+## File sizes: never cached
+
+Pass sizes drive the whole search, so `EncoderSupport.fileSize` must read the file system every time (`FileManager.attributesOfItem`). Don't switch it to `URL.resourceValues(forKeys: [.fileSizeKey])`: those values are cached on the URL, and the early-abort check polls the growing work file through the same URL that is measured when the pass ends. That once made every pass look tiny, and a 1 MB target produced an 11.69 MB file. As a backstop, `encodeBody` deletes the output and throws `outputOverTarget` if the delivered file is ever over the target.
+
 ## File copies: clone first
 
 All internal file copies go through `EncoderSupport.copyFile`. It tries an APFS `clonefile(2)` copy-on-write clone first (instant, no extra space) and falls back to a chunked copy with progress for cross-volume or network destinations. Don't replace it with `FileManager.copyItem` or ad-hoc copying.
