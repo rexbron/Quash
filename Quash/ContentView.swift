@@ -6,8 +6,17 @@ import UniformTypeIdentifiers
 // MARK: - Content View
 
 struct ContentView: View {
-    @StateObject private var queue = BatchQueue()
+    @StateObject private var queue: BatchQueue
     @EnvironmentObject private var appState: AppState
+
+    /// `queue` is injectable so previews (and the README screenshots) can show a populated queue.
+    init() {
+        _queue = StateObject(wrappedValue: BatchQueue())
+    }
+
+    init(queue: BatchQueue) {
+        _queue = StateObject(wrappedValue: queue)
+    }
 
     @State private var targetSizeMB:        Double = 100
     @State private var targetSizeText:      String = "100"
@@ -99,9 +108,9 @@ struct ContentView: View {
                     .fill(queue.hardwareAvailable ? Color.green : Color.orange)
                     .frame(width: 6, height: 6)
                     .shadow(color: queue.hardwareAvailable ? .green : .orange, radius: 3)
-                Text(queue.hardwareAvailable
-                     ? "Hardware Acceleration · \(queue.hwSlots) parallel passes"
-                     : "Software Encoding Mode")
+                Text(!queue.hardwareAvailable ? "Software Encoding Mode"
+                     : queue.hwSlots > 1 ? "Hardware Acceleration · \(queue.hwSlots) parallel passes"
+                     : "Hardware Acceleration")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.white.opacity(0.5))
             }
@@ -596,3 +605,68 @@ struct GhostButtonStyle: ButtonStyle {
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
     }
 }
+
+// MARK: - Previews
+//
+// Also the source of the README screenshots in docs/screenshots/.
+
+#if DEBUG
+@MainActor
+private enum PreviewQueue {
+    static func populated() -> BatchQueue {
+        let queue = BatchQueue()
+        func item(_ name: String, target: Double = 25) -> QueueItem {
+            let url = URL(fileURLWithPath: "/Users/Shared/Movies/\(name)")
+            return QueueItem(inputURL: url, outputURL: BatchQueue.autoOutputURL(for: url),
+                             targetSizeMB: target, allowResolutionReduce: true)
+        }
+
+        let done = item("Birthday.mov")
+        done.status = .done
+        done.result = .success(outputURL: done.outputURL, finalSizeMB: 23.8, duration: 95, resolutionScale: 1)
+
+        let encoding = item("Beach trip.mov")
+        encoding.status = .encoding
+        encoding.progress = EncodingProgress(framesEncoded: 620, totalFrames: 1000, elapsedSeconds: 72,
+                                             estimatedSecondsRemaining: 41, isHardwareAccelerated: true,
+                                             passNumber: 2, currentFPS: 58, currentQ: 0.47,
+                                             encodeWidth: 3840, encodeHeight: 2160)
+
+        queue.items = [done, encoding, item("Talk recording.mp4"), item("Screen capture.mov")]
+        queue.isProcessing = true
+        return queue
+    }
+}
+
+/// Parks initial keyboard focus on an invisible view, so the target-size field
+/// isn't shown with its text selected.
+private struct ScreenshotHost<Content: View>: View {
+    @FocusState private var parked: Bool
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        content
+            .overlay(alignment: .topLeading) {
+                Color.clear.frame(width: 1, height: 1).focusable().focused($parked)
+            }
+            .defaultFocus($parked, true)
+            .preferredColorScheme(.dark)
+    }
+}
+
+#Preview("Quash") {
+    ScreenshotHost {
+        ContentView(queue: PreviewQueue.populated())
+            .environmentObject(AppState())
+    }
+    .frame(height: 1010)
+}
+
+#Preview("Quash") {
+    ScreenshotHost {
+        ContentView()
+            .environmentObject(AppState())
+    }
+    .frame(height: 600)
+}
+#endif

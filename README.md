@@ -4,6 +4,12 @@
 
 Quash re-encodes video to HEVC (H.265) so it lands just under the size you ask for — 25 MB for an email attachment, 100 MB for an upload limit, whatever you need. It uses the Mac's hardware video encoder, so it's fast and stays out of your way.
 
+<p align="center">
+  <img src="docs/screenshots/main-window.png" alt="Quash's main window: a drop zone for video files, and settings for the target file size and resolution reduction" width="420">
+  &nbsp;
+  <img src="docs/screenshots/queue.png" alt="Quash encoding a queue: one video finished at 23.8 MB, one on pass 2 at 62% with 41 seconds left, and two waiting" width="310">
+</p>
+
 ## Features
 
 - **Hit a target size.** Type a size or pick a preset (25 – 500 MB). Quash searches for the highest quality that fits, typically finishing within 10% under the target.
