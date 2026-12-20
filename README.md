@@ -1,6 +1,6 @@
 # Quash
 
-**Shrink videos to an exact file size on your Mac.**
+**Price is Right Rules for Video Encoding**
 
 Quash re-encodes video to HEVC (H.265) so it lands just under the size you ask for — 25 MB for an email attachment, 100 MB for an upload limit, whatever you need. It uses the Mac's hardware video encoder, so it's fast and stays out of your way.
 
