@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import Quash
@@ -39,6 +40,38 @@ struct AppStateTests {
         state.pendingURLs = [URL(fileURLWithPath: "/existing.mov")]
         state.handleIncomingURL(url)
         #expect(state.pendingURLs == [URL(fileURLWithPath: "/existing.mov")])
+    }
+}
+
+/// Files handed over by the Finder Quick Action, Open With, or the Dock icon.
+@MainActor
+@Suite("Opening files from outside the app")
+struct OpenFilesTests {
+
+    @Test("Opened files queue up for the window, after any already waiting")
+    func filesAreQueued() {
+        let delegate = AppDelegate()
+        delegate.appState.pendingURLs = [URL(fileURLWithPath: "/Movies/waiting.mov")]
+        delegate.application(NSApplication.shared, open: [URL(fileURLWithPath: "/Movies/a.mov"),
+                                                          URL(fileURLWithPath: "/Movies/b.mp4")])
+        #expect(delegate.appState.pendingURLs.map(\.path) == ["/Movies/waiting.mov", "/Movies/a.mov", "/Movies/b.mp4"])
+    }
+
+    @Test("quash:// URLs still work through the same path")
+    func quashURLs() {
+        let delegate = AppDelegate()
+        delegate.application(NSApplication.shared, open: [URL(string: "quash://open?url=file:///Movies/a.mov")!])
+        #expect(delegate.appState.pendingURLs.map(\.path) == ["/Movies/a.mov"])
+    }
+
+    @Test("Opening files reopens the window only when none is showing", arguments: [false, true])
+    func reopensWindow(windowShowing: Bool) {
+        let delegate = AppDelegate()
+        delegate.hasVisibleMainWindow = { windowShowing }
+        var asked = false
+        delegate.appState.setShowMainWindow { asked = true }
+        delegate.application(NSApplication.shared, open: [URL(fileURLWithPath: "/Movies/a.mov")])
+        #expect(asked == !windowShowing)
     }
 }
 
@@ -112,5 +145,32 @@ struct BatchQueueTests {
 
         queue.removeItem(id: queue.items[0].id)
         #expect(queue.items.map(\.filename) == ["c.mov"])
+    }
+}
+
+/// The Finder Quick Action once declared the Editor role. Finder replaces the selected
+/// file with whatever an Editor action returns; ours returned nothing, so the user's
+/// video was deleted. Checks the extension as actually embedded in the app.
+@Suite("Finder Quick Action safety")
+struct QuickActionTests {
+
+    private func extensionAttributes() throws -> [String: Any] {
+        let plugIns = try #require(Bundle.main.builtInPlugInsURL)
+        let info = plugIns.appendingPathComponent("QuashAction.appex/Contents/Info.plist")
+        let plist = try #require(NSDictionary(contentsOf: info) as? [String: Any], "missing \(info.path)")
+        let ext = try #require(plist["NSExtension"] as? [String: Any])
+        return try #require(ext["NSExtensionAttributes"] as? [String: Any])
+    }
+
+    @Test("Declares the Viewer role, so Finder never replaces the selected file")
+    func viewerRole() throws {
+        let role = try extensionAttributes()["NSExtensionServiceRoleType"] as? String
+        #expect(role == "NSExtensionServiceRoleTypeViewer")
+    }
+
+    @Test("Only offered for movies")
+    func moviesOnly() throws {
+        let rule = try #require(try extensionAttributes()["NSExtensionActivationRule"] as? [String: Any])
+        #expect(Set(rule.keys) == ["NSExtensionActivationSupportsMovieWithMaxCount"])
     }
 }

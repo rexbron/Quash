@@ -4,7 +4,7 @@ Guidance for AI coding agents (and humans) working in this repository. Read this
 
 ## Project
 
-**Quash** — macOS SwiftUI app that re-encodes video to HEVC (H.265) at a user-specified target file size, using VideoToolbox + AVFoundation hardware encoding. Sandboxed, with a Finder Quick Action extension (work in progress).
+**Quash** — macOS SwiftUI app that re-encodes video to HEVC (H.265) at a user-specified target file size, using VideoToolbox + AVFoundation hardware encoding. Sandboxed, with a Finder Quick Action extension (right-click videos → Quick Actions → Quash).
 
 - Minimum macOS: 15.7. Requires Xcode 27 or later: the project uses the Xcode 27 `project.xcproj` format, and the code relies on Swift 6.2 features (default `MainActor` isolation, `nonisolated` types).
 - Bundle IDs: `HunterCamera.Quash` (app), `HunterCamera.Quash.QuashAction` (extension).
@@ -44,7 +44,7 @@ xcodebuild -project Quash.xcodeproj -scheme QuashAction -configuration Debug bui
 - `SizingTests`: container-overhead model, AAC budget snapping, even encode dimensions.
 - `ModelTests`: `EncodingProgress` formatting, `EncoderError` messages.
 - `EncoderSupportTests`: `fileSize` and `copyFile`, including that it clones on APFS (progress reported once, at 1.0).
-- `AppAndQueueTests`: `quash://` parsing and `BatchQueue` bookkeeping.
+- `AppAndQueueTests`: `quash://` parsing, files opened from outside the app (`AppDelegate.application(_:open:)`), and `BatchQueue` bookkeeping.
 - `SizeSearchTests`: the size search against simulated encoders (exponential q→size, quantised to 0.02 steps). Includes a replay of a real logged encode, and safety/termination properties over a grid of curves, initial q values and slot counts.
 - `EncoderIntegrationTests` (tag `integration`, serialized): real encodes of a generated 3-second clip (`TestMedia.makeClip`). They check that the output is HEVC and under the target with the hardware encoder required and with software forced, the too-small-target error, and the cancellation contract. The hardware test is skipped on Macs without a hardware HEVC encoder. They take a few seconds and use the hardware encoder.
 
@@ -57,20 +57,24 @@ When you change the search, add or extend a `SizeSearchTests` case first; they r
 ### Main app (`Quash/`)
 
 - **`H265EncoderApp.swift`** — `@main` SwiftUI entry, plus:
-  - `AppDelegate` — requests notification permission; deletes orphaned `quash_tmp_best_*` / `quash_work_*` files in `temporaryDirectory` on launch and terminate.
-  - `AppState` — decodes incoming `quash://open?url=…` URLs into `pendingURLs`; `ContentView` adds them to the queue.
+  - `AppDelegate` — owns `AppState`; receives files from the Quick Action, Open With and the Dock icon (movie document types in `Info.plist`), plus `quash://` URLs, in `application(_:open:)`, and reopens a window if none is showing. Requests notification permission; deletes orphaned `quash_tmp_best_*` / `quash_work_*` files in `temporaryDirectory` on launch and terminate.
+  - `AppState` — `pendingURLs` (files opened from outside; `ContentView` adds them to its queue without starting) and decoding of `quash://open?url=…` URLs.
+  - Both scenes use `.handlesExternalEvents(matching: [])`. Without it, SwiftUI opens a new main window (with its own empty queue) or the Log window for every opened file. The catch: a launch *to open files* (the Quick Action with Quash closed) then creates no window at all (`.defaultLaunchBehavior(.presented)` doesn't change that). So `QuashApp.body` registers `AppState.showMainWindow` from the app-level `openWindow`, and `application(_:open:)` uses it when no main window is showing. Don't move that registration into a view: with no window, no view ever appears. `application(_:open:)` also calls `NSApp.activate()`, because the extension can't activate Quash itself (Finder, not the extension, is frontmost).
   - `DockProgress` — Dock-tile progress bar. `EncodeNotifications` — user notifications.
 - **`ContentView.swift`** — the whole main-window UI (drop zone, settings, queue). Owns a `@StateObject BatchQueue`. Drop, file importer, and URL-scheme input all go through `addURLs`. Also owns the output-directory permission flow (see "Sandbox" below). Its `#Preview`s (sample queue, dark appearance, focus parked off the text field) produce the README screenshots in `docs/screenshots/`; re-render them when the UI changes.
 - **`BatchQueue.swift`** — `QueueItem` (per-file state) and `BatchQueue`, which runs files **one at a time**, creating a `VideoEncoder` per file. Each running file has a single `ActiveJob` (encoder, completion watcher, progress forwarding, security-scoped URLs) released in one place. Also detects the hardware slot count, drives `DockProgress`, and posts notifications.
 - **`VideoEncoder.swift`** — the encoding engine. See "Encoder pipeline".
 - **`Encodersupport.swift`** — `enum EncoderSupport` namespace of `nonisolated` helpers: the `QuashLog` logger, the one-time `hardwareHEVCAvailable` probe, `fileSize`, and `copyFile`. Also `CancelFlag`.
 - **`LogStore.swift` / `LogView.swift`** — in-memory log ring buffer and the Log window (⌘⇧L). Everything logged via `EncoderSupport.log` goes to both `os.Logger` and this window.
-- **`ActionRequestHandler.swift`** — builds a `quash://open?url=…` URL from selected files and opens it via `NSWorkspace`. This is the intended Quick Action handoff logic.
 - **`ViewController.swift` / `Base.lproj/Main.storyboard`** — unused AppKit template leftovers. The storyboard references `ViewController`, so remove both together if you remove them.
 
 ### Finder Quick Action extension (`QuashAction/`)
 
-`ActionViewController.swift` is still the Xcode template (handles text, not files) and is **not functional**. The intended contract: the extension launches `quash://open?url=…`, and `AppState.handleIncomingURL` parses it. Wiring the logic from `ActionRequestHandler.swift` into this target is open work.
+A no-UI action extension (`com.apple.services`, editor role, movies only, up to 100 at once) shown in Finder as **Quick Actions → Quash** and in the Preview pane. `ActionRequestHandler` collects the selected file URLs and opens them with the containing `Quash.app` via `NSWorkspace.open(_:withApplicationAt:)`. The app adds them to the queue; it doesn't start encoding.
+
+**Never use the Editor role** (`NSExtensionServiceRoleTypeEditor`): Finder replaces the selected file with whatever an Editor action returns, and an early version that returned nothing deleted the user's video. The extension declares the Viewer role and finishes with `completeRequest(returningItems: nil)`; `QuickActionTests` checks the role in the built app. Test changes to the extension on copies of videos only.
+
+Hand files over by **opening** them with the app, as Finder's Open With does: that is what grants the sandboxed app read access. Don't pass paths in a `quash://` URL; the app would receive names it isn't allowed to open. The extension must be signed to register; with your own team set, run the app once and, if Finder doesn't list it, enable it in System Settings → General → Login Items & Extensions → Finder.
 
 ## File sizes: never cached
 

@@ -210,7 +210,7 @@
         "ENABLE_USER_SELECTED_FILES[config=Release]": "readwrite",
         "GENERATE_INFOPLIST_FILE": "YES",
         "INFOPLIST_FILE": "QuashAction/Info.plist",
-        "INFOPLIST_KEY_CFBundleDisplayName": "QuashAction",
+        "INFOPLIST_KEY_CFBundleDisplayName": "Quash Video",
         "INFOPLIST_KEY_NSHumanReadableCopyright": "",
         "LD_RUNPATH_SEARCH_PATHS": [
           "$(inherited)",

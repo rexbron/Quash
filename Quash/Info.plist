@@ -14,6 +14,23 @@
 	  Info.plist keys — they live in Quash.entitlements, referenced by
 	  CODE_SIGN_ENTITLEMENTS.
 	-->
+	<!-- Lets the Quick Action, Finder's Open With, and the Dock icon hand videos to Quash.
+	     Alternate rank: Quash never becomes the default app for movies. -->
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Movie</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.movie</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

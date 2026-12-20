@@ -4,26 +4,32 @@ import UserNotifications
 
 // MARK: - Quash App
 //
-// Registers the "quash://" URL scheme so the QuashAction extension
-// can open the app and pass selected video files from Finder.
-//
-// URL format: quash://open?url=<file-url>&url=<file-url>...
+// Videos arrive from the window (drop, Browse), and from outside through the app
+// delegate: the Finder Quick Action (QuashAction), Open With, the Dock icon, and
+// quash://open?url=<file-url>&url=… URLs. They're added to the queue, not started.
 
 @main
 struct QuashApp: App {
 
-    @StateObject private var appState = AppState()
+    static let mainWindowID = "main"
+
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        WindowGroup {
-            ContentView()
-                .environmentObject(appState)
-                .onOpenURL { url in
-                    appState.handleIncomingURL(url)
-                }
+        // Registered here, not by a window: a launch to open files (the Quick Action with
+        // Quash closed) creates no window, so nothing in a window could ever reopen one.
+        let _ = appDelegate.appState.setShowMainWindow { [openWindow] in
+            openWindow(id: Self.mainWindowID)
         }
+
+        WindowGroup(id: Self.mainWindowID) {
+            ContentView()
+                .environmentObject(appDelegate.appState)
+        }
+        // Opened files must not spawn a window each (every window has its own queue).
+        // AppDelegate.application(_:open:) delivers them, reopening a window if needed.
+        .handlesExternalEvents(matching: [])
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
         .commands {
@@ -38,12 +44,16 @@ struct QuashApp: App {
             LogView()
         }
         .windowResizability(.contentMinSize)
+        .handlesExternalEvents(matching: [])     // otherwise opened files pop up the Log window
     }
 }
 
 // MARK: - App Delegate
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+
+    /// Owned here so files opened from outside the app can reach the window.
+    let appState = AppState()
 
     /// Temp file for oscillation recovery. Per-encode UUID avoids collisions
     /// when multiple encodes run concurrently.
@@ -66,6 +76,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         // Normal quit — clean up if an encode was running.
         cleanUpTempFiles()
+    }
+
+    /// Files from the Quick Action, Open With, or the Dock icon, and quash:// URLs.
+    /// The window's queue picks them up from `appState.pendingURLs`.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls where url.scheme == "quash" {
+            appState.handleIncomingURL(url)
+        }
+        let files = urls.filter(\.isFileURL)
+        if !files.isEmpty { appState.pendingURLs += files }
+        EncoderSupport.log.info("Opened \(urls.count) item(s) from outside Quash")
+
+        // Bring a window back if they were all closed; otherwise the files wait unseen.
+        if hasVisibleMainWindow() {
+            mainWindow()?.makeKeyAndOrderFront(nil)
+        } else {
+            appState.showMainWindow?()
+        }
+        // The Quick Action can't activate Quash for us: under cooperative activation only
+        // the frontmost app (Finder, not the extension) may hand activation over. So come
+        // forward ourselves, as the files arrive in response to the user's click.
+        NSApp.activate()
+    }
+
+    private func mainWindow() -> NSWindow? {
+        NSApp.windows.first { $0.identifier?.rawValue.hasPrefix(QuashApp.mainWindowID) == true }
+    }
+
+    /// Whether a main window (not the Log window) is on screen. Replaceable for tests.
+    var hasVisibleMainWindow: () -> Bool = {
+        NSApp.windows.contains {
+            $0.isVisible && $0.identifier?.rawValue.hasPrefix(QuashApp.mainWindowID) == true
+        }
     }
 
     // MARK: - Helpers
@@ -172,15 +215,20 @@ enum EncodeNotifications {
 
 // MARK: - App State
 
-/// Shared state ContentView observes for externally-opened files.
-/// When the Finder Quick Action opens Quash with a quash:// URL,
-/// AppState decodes it and publishes the file URLs for ContentView.
+/// Shared state ContentView observes for files opened from outside the window.
 @MainActor
 final class AppState: ObservableObject {
 
-    /// File URLs received from the Finder Quick Action.
-    /// ContentView observes this and loads the first URL automatically.
+    /// Files opened from outside the window (Quick Action, Open With, Dock, quash://).
+    /// ContentView adds them to its queue and clears this.
     @Published var pendingURLs: [URL] = []
+
+    /// Opens a main window; set by QuashApp from its body.
+    private(set) var showMainWindow: (() -> Void)?
+
+    func setShowMainWindow(_ action: @escaping () -> Void) {
+        showMainWindow = action
+    }
 
     func handleIncomingURL(_ url: URL) {
         guard url.scheme == "quash", url.host == "open" else { return }

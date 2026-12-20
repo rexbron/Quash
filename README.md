@@ -14,7 +14,7 @@ Quash re-encodes video to HEVC (H.265) so it lands just under the size you ask f
 
 - **Hit a target size.** Type a size or pick a preset (25 – 500 MB). Quash searches for the highest quality that fits, typically finishing within 10% under the target.
 - **Hardware accelerated.** Uses VideoToolbox's hardware HEVC encoder. On Max and Ultra chips it runs several trial encodes in parallel to converge faster.
-- **Batch queue.** Drop in as many files as you like; they're processed one after another.
+- **Batch queue.** Drop in as many files as you like, or send them from Finder with the Quash Quick Action; they're processed one after another.
 - **Optional resolution reduction.** When a target is too small to reach at full resolution, Quash can step down to ½, ¼ or ⅛ size instead of producing a blocky mess.
 - **Audio always kept.** AAC audio gets a share of the budget (64–160 kbps) and is never dropped.
 - **Cancel keeps your progress.** Cancelling a long encode saves the best under-target attempt so far.
@@ -29,7 +29,7 @@ Every Mac that can run macOS 15.7 has a hardware HEVC encoder, and Quash uses it
 
 ## Using Quash
 
-1. Drop video files onto the window, or click **Browse Files**.
+1. Drop video files onto the window or click **Browse Files**. From Finder, you can also right-click videos and choose **Quick Actions → Quash**, use **Open With → Quash**, or drop them on Quash in the Dock. They're added to the queue; nothing starts until you click **Quash**.
 2. Set the **Target File Size** and choose whether Quash may **Reduce Resolution if Needed**.
 3. Click **Quash**. The first time you save into a folder, macOS asks you to grant access to it. That's the sandbox; Quash remembers the grant.
 
@@ -105,7 +105,6 @@ xcodebuild -project Quash.xcodeproj -scheme Quash -configuration Debug build
 
 Quash is young. Known gaps:
 
-- The **Finder Quick Action** extension (`QuashAction`) is still a template stub. The handoff logic exists (`Quash/ActionRequestHandler.swift` and the `quash://` URL scheme) but isn't wired into the extension yet.
 - Test coverage is still early: unit tests for the sizing math, file handling and queue, plus a few end-to-end encodes. Run them with ⌘U.
 
 Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
